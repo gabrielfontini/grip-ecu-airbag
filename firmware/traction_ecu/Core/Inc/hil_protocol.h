@@ -19,7 +19,9 @@ typedef enum
   HIL_MSG_TIMING = 0x83U,
   HIL_MSG_RUNTIME = 0x84U,
   HIL_MSG_EXEC = 0x85U,
-  HIL_MSG_EXEC_COUNTERS = 0x86U
+  HIL_MSG_EXEC_COUNTERS = 0x86U,
+  HIL_MSG_CRASH = 0x87U,           /* EXTRA: airbag status */
+  HIL_MSG_CRASH_TASK = 0x88U       /* EXTRA: tCrash measurements */
 } HilMessageType;
 
 typedef struct

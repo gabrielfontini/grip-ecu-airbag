@@ -4,6 +4,18 @@ Mudanças de requisito, de arquitetura ou de hardware em relação ao marco
 anterior, com o motivo e a evidência. Cada item aponta o commit ou o arquivo
 em que a mudança aparece.
 
+## Extra após o M2: acelerômetro e airbags
+
+- **O quê:** GY-521 (MPU-6050) em I2C3, tarefa `tCrash`, cinco saídas de airbag
+  (LEDs) e animação no painel. O professor sugeriu o acelerômetro.
+- **Situação:** **extra**, fora do contrato do M0; R1–R11 e RT1–RT5 não dependem
+  dele e nenhum requisito Must/Should mudou.
+- **Impacto no que já existia:** tCanRx e tSafety sobem um nível (11 e 10) para
+  abrir a prioridade 9; tDiagnostics passa de 200 para 100 ms, ainda com uma
+  mensagem por ativação; disparo de airbag entra no fail-safe (`ECU_EVT_CRASH`).
+- **Pendente:** medir C, R, S e pilha da tCrash na placa e refazer a RTA
+  (`analise/medicoes.py` já inclui a tarefa quando o ensaio tem a 0x88).
+
 ## M1 → M2
 
 ### 1. VCP do HIL de 115 200 para 230 400 bit/s (feedback do M1: tHilTx)

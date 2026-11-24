@@ -5,7 +5,8 @@ FIRMWARE_INC := ../firmware/traction_ecu/Core/Inc
 SOURCES := test_firmware.c \
 	../firmware/traction_ecu/Core/Src/traction_control.c \
 	../firmware/traction_ecu/Core/Src/j1939_codec.c \
-	../firmware/traction_ecu/Core/Src/hil_protocol.c
+	../firmware/traction_ecu/Core/Src/hil_protocol.c \
+	../firmware/traction_ecu/Core/Src/crash_detect.c
 
 .PHONY: all clean test
 

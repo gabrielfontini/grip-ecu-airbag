@@ -17,8 +17,12 @@ typedef enum
   ECU_TASK_HIL_RX,
   ECU_TASK_HIL_CTRL,
   ECU_TASK_HIL_TX,
+  ECU_TASK_CRASH,          /* EXTRA: reported in 0x88, not in 0x82-0x86 */
   ECU_TASK_COUNT
 } EcuTaskId;
+
+/* Tasks carried by the fixed 64-byte messages 0x82-0x86. */
+#define ECU_TASK_REPORTED ((uint32_t)ECU_TASK_CRASH)
 
 /* Per-task measurements. All "cycles" are DWT->CYCCNT at SystemCoreClock.
  *

@@ -1,11 +1,13 @@
 #include "traction_ecu.h"
 
 #include "can_driver.h"
+#include "crash_detect.h"
 #include "ecu_diag.h"
 #include "hil_protocol.h"
 #include "hil_uart_driver.h"
 #include "j1939_codec.h"
 #include "main.h"
+#include "mpu6050_driver.h"
 #include "traction_control.h"
 
 #include "FreeRTOS.h"
@@ -29,12 +31,12 @@
 #define CAN_TX_PERIOD_MS          10U
 #define SAFETY_PERIOD_MS          20U
 #define HIL_CTRL_PERIOD_MS        10U
-/* tDiagnostics runs every 200 ms and sends ONE supervision message per job
- * (0x82, 0x83, 0x84, 0x85, 0x86 in turn), so each still goes out at 1 Hz
- * but tHilTx never has more than one 64-byte diagnostic frame ahead of the
- * 10 ms actuator frame (M1 RTA: tHilTx R = 24.4 ms > D with the burst). */
-#define DIAGNOSTICS_PERIOD_MS    200U
-#define DIAGNOSTICS_SLOTS          5U
+/* tDiagnostics runs every 100 ms and sends ONE supervision message per job:
+ * the crash status 0x87 in the even jobs (5 Hz) and 0x82-0x86, 0x88 in turn
+ * in the odd ones (each every 1.2 s). tHilTx therefore never has more than
+ * one 64-byte diagnostic frame ahead of the 10 ms actuator frame. */
+#define DIAGNOSTICS_PERIOD_MS    100U
+#define DIAGNOSTICS_SLOTS          6U
 #define STATE_MUTEX_TIMEOUT_MS     1U
 
 /* Fallback for bench work without a CAN link: wheel speeds, demand and
@@ -51,8 +53,20 @@
 #define BUTTON_DEBOUNCE_MS       100U
 #define BUS_OFF_HOLD_MS          100U
 
-#define PRIO_CAN_RX     (tskIDLE_PRIORITY + 10U)
-#define PRIO_SAFETY     (tskIDLE_PRIORITY + 9U)
+/* EXTRA (airbag) */
+#define CRASH_COMMAND_QUEUE_LENGTH 2U
+#define CRASH_INT_TIMEOUT_MS      20U   /* 4 blocks without the INT pin */
+#define CRASH_POLL_MS              5U   /* sensor absent or INT not wired */
+#define CRASH_PROBE_PERIOD_MS   1000U
+#define CRASH_MAX_READ_ERRORS      3U
+#define CRASH_ARM_SPEED_MPS     2.78F   /* 10 km/h */
+#define CRASH_ARM_HOLD_MS        500U   /* stays armed after a sudden stop */
+#define CRASH_REARM_SPEED_MPS   1.0F
+#define CRASH_NOTIFY_BLOCK      (1UL << 0)
+
+#define PRIO_CAN_RX     (tskIDLE_PRIORITY + 11U)
+#define PRIO_SAFETY     (tskIDLE_PRIORITY + 10U)
+#define PRIO_CRASH      (tskIDLE_PRIORITY + 9U)
 #define PRIO_ESTIMATOR  (tskIDLE_PRIORITY + 8U)
 #define PRIO_CONTROL    (tskIDLE_PRIORITY + 7U)
 #define PRIO_CAN_TX     (tskIDLE_PRIORITY + 6U)
@@ -90,7 +104,7 @@ typedef struct __attribute__((packed))
   uint32_t button_latency_us_max;
   uint16_t control_wcet_us;
   uint16_t estimator_wcet_us;
-  uint16_t stack_high_water[ECU_TASK_COUNT];
+  uint16_t stack_high_water[ECU_TASK_REPORTED];
   uint16_t hil_message_losses;
   uint16_t hil_uart_dropped_bytes;
   uint16_t hil_uart_tx_timeouts;
@@ -101,8 +115,8 @@ _Static_assert(sizeof(EcuDiagnosticPayload) == 64U,
 
 typedef struct __attribute__((packed))
 {
-  uint16_t wcet_us[ECU_TASK_COUNT];
-  uint16_t release_jitter_us[ECU_TASK_COUNT];
+  uint16_t wcet_us[ECU_TASK_REPORTED];
+  uint16_t release_jitter_us[ECU_TASK_REPORTED];
   uint32_t e2e_latency_us_max;
   uint32_t e2e_latency_us_last;
   uint32_t can_bus_off_events;
@@ -123,9 +137,9 @@ _Static_assert(sizeof(EcuTimingPayload) == 64U,
 /* 0x85: measured execution and response times (M2). */
 typedef struct __attribute__((packed))
 {
-  uint16_t exec_max_01us[ECU_TASK_COUNT];   /* C max, 0.1 us, preemption excluded */
-  uint16_t exec_avg_01us[ECU_TASK_COUNT];   /* C mean, 0.1 us */
-  uint16_t response_max_us[ECU_TASK_COUNT]; /* R max from release, us */
+  uint16_t exec_max_01us[ECU_TASK_REPORTED];   /* C max, 0.1 us, preemption excluded */
+  uint16_t exec_avg_01us[ECU_TASK_REPORTED];   /* C mean, 0.1 us */
+  uint16_t response_max_us[ECU_TASK_REPORTED]; /* R max from release, us */
   uint16_t scheduler_lock_max_01us;         /* uxTaskGetSystemState */
   uint16_t button_edges;                    /* B1 ISR notifications (with bounce) */
   uint16_t button_accepted;                 /* after the 100 ms debounce */
@@ -137,9 +151,9 @@ _Static_assert(sizeof(EcuExecPayload) == 60U,
 /* 0x86: sample counts and state_mutex blocking (M2). */
 typedef struct __attribute__((packed))
 {
-  uint32_t activations[ECU_TASK_COUNT];
-  uint16_t mutex_hold_max_01us[ECU_TASK_COUNT]; /* longest critical section */
-  uint8_t mutex_wait_max_us[ECU_TASK_COUNT];    /* longest wait to take it */
+  uint32_t activations[ECU_TASK_REPORTED];
+  uint16_t mutex_hold_max_01us[ECU_TASK_REPORTED]; /* longest critical section */
+  uint8_t mutex_wait_max_us[ECU_TASK_REPORTED];    /* longest wait to take it */
   uint8_t mutex_timeouts;
 } EcuCountersPayload;
 
@@ -149,7 +163,7 @@ _Static_assert(sizeof(EcuCountersPayload) == 64U,
 typedef struct __attribute__((packed))
 {
   uint32_t window_us;
-  uint16_t task_permille[ECU_TASK_COUNT];
+  uint16_t task_permille[ECU_TASK_REPORTED];
   uint16_t idle_permille;
   uint16_t timer_task_permille;
   uint16_t other_permille;
@@ -158,6 +172,100 @@ typedef struct __attribute__((packed))
 
 _Static_assert(sizeof(EcuRuntimePayload) == 30U,
                "HIL runtime payload layout changed");
+
+/* EXTRA 0x87: airbag status (5 Hz and at once when an airbag deploys). */
+typedef struct __attribute__((packed))
+{
+  uint8_t sensor_state;      /* CrashSensorState */
+  uint8_t who_am_i;
+  uint8_t flags;             /* CRASH_FLAG_* */
+  uint8_t deployed_mask;     /* AIRBAG_* */
+  uint8_t directions;        /* CRASH_DIR_* of the deployment */
+  uint8_t reserved;
+  int16_t accel_mg[3];       /* last raw sample */
+  uint16_t window_peak_cg;   /* |axy| max since the previous 0x87, 0.01 g */
+  uint16_t event_peak_cg;    /* last event */
+  int16_t event_dvx_mmps;
+  int16_t event_dvy_mmps;
+  uint16_t event_ms;         /* event start -> decision (samples at 1 kHz) */
+  uint16_t deploy_latency_us;/* INT ISR of the block -> outputs written */
+  uint16_t rejected_events;  /* below the deploy conditions */
+  uint16_t unarmed_events;   /* above them, but the car was not armed */
+  uint16_t deployments;
+  uint16_t i2c_errors;
+  uint16_t fifo_resets;
+  uint32_t samples;
+} EcuCrashPayload;
+
+_Static_assert(sizeof(EcuCrashPayload) == 38U,
+               "HIL crash payload layout changed");
+
+/* EXTRA 0x88: what 0x82-0x86 report for the other tasks. */
+typedef struct __attribute__((packed))
+{
+  uint32_t activations;
+  uint16_t span_max_us;
+  uint16_t exec_max_01us;
+  uint16_t exec_avg_01us;
+  uint16_t response_max_us;
+  uint16_t stack_high_water;
+  uint16_t cpu_permille;
+  uint16_t mutex_hold_max_01us;
+  uint16_t mutex_wait_max_us;
+} EcuCrashTaskPayload;
+
+_Static_assert(sizeof(EcuCrashTaskPayload) == 20U,
+               "HIL crash task payload layout changed");
+
+typedef enum
+{
+  CRASH_SENSOR_ABSENT = 0,
+  CRASH_SENSOR_OK,
+  CRASH_SENSOR_NO_INT        /* answers on I2C, but PC6 never pulses */
+} CrashSensorState;
+
+enum
+{
+  CRASH_FLAG_ARMED = (1U << 0),
+  CRASH_FLAG_DEPLOYED = (1U << 1),
+  CRASH_FLAG_TEST_PULSE = (1U << 2), /* deployment came from the 0x02 pulse */
+  CRASH_FLAG_IN_EVENT = (1U << 3)
+};
+
+/* 0x02 (PC -> ECU): bench test pulse or rearm. */
+typedef struct __attribute__((packed))
+{
+  uint8_t kind;              /* 1 = test pulse, 2 = rearm */
+  uint8_t duration_ms;
+  int16_t ax_cg;             /* half-sine peak, 0.01 g */
+  int16_t ay_cg;
+} CrashCommand;
+
+enum
+{
+  CRASH_CMD_TEST_PULSE = 1U,
+  CRASH_CMD_REARM = 2U
+};
+
+typedef struct
+{
+  CrashDetector detector;
+  EcuCrashPayload status;    /* tCrash writes, tDiagnostics copies (critical) */
+  bool sensor_present;
+  uint32_t read_errors;
+  TickType_t last_probe;
+  bool probed;
+  TickType_t last_armed;
+  bool ever_armed;
+  bool armed;
+  float speed_mps;
+  bool speed_valid;
+  uint32_t block_isr_us;
+  CrashCommand pulse;
+  uint32_t pulse_sample;
+  bool pulse_active;
+  bool pulse_in_event;
+} CrashContext;
 
 #define RUNTIME_SLOTS (ECU_TASK_COUNT + 3U)   /* + idle, timer, other */
 #define RUNTIME_STATUS_CAPACITY (ECU_TASK_COUNT + 6U)
@@ -169,6 +277,7 @@ typedef struct
   QueueHandle_t hil_control_mailbox;
   QueueHandle_t hil_plant_queue;
   QueueHandle_t hil_tx_queue;
+  QueueHandle_t crash_command_queue;
   StreamBufferHandle_t hil_rx_stream;
   SemaphoreHandle_t state_mutex;
   EventGroupHandle_t events;
@@ -194,6 +303,8 @@ typedef struct
 } TractionEcuContext;
 
 static TractionEcuContext ecu;
+static CrashContext crash;
+static uint16_t crash_cpu_permille;
 
 static void CanRxTask(void *argument);
 static void EstimatorTask(void *argument);
@@ -204,8 +315,11 @@ static void DiagnosticsTask(void *argument);
 static void HilRxTask(void *argument);
 static void HilControlTask(void *argument);
 static void HilTxTask(void *argument);
+static void CrashTask(void *argument);
 static void SlipHoldTimerCallback(TimerHandle_t timer);
 static void build_runtime_payload(EcuRuntimePayload *payload);
+static void send_crash(void);
+static void Airbag_Init(void);
 
 static uint16_t sat16(uint32_t value)
 {
@@ -273,6 +387,8 @@ bool TractionEcu_Create(FDCAN_HandleTypeDef *can_handle)
   ecu.hil_control_mailbox = xQueueCreate(1U, sizeof(EcuControlOutput));
   ecu.hil_plant_queue = xQueueCreate(HIL_PLANT_QUEUE_LENGTH, sizeof(EcuPlantState));
   ecu.hil_tx_queue = xQueueCreate(HIL_TX_QUEUE_LENGTH, sizeof(HilMessage));
+  ecu.crash_command_queue = xQueueCreate(CRASH_COMMAND_QUEUE_LENGTH,
+                                         sizeof(CrashCommand));
   ecu.hil_rx_stream = xStreamBufferCreate(HIL_RX_STREAM_LENGTH, 1U);
   ecu.state_mutex = xSemaphoreCreateMutex();
   ecu.events = xEventGroupCreate();
@@ -284,6 +400,7 @@ bool TractionEcu_Create(FDCAN_HandleTypeDef *can_handle)
   if ((ecu.can_rx_queue == NULL) || (ecu.control_mailbox == NULL) ||
       (ecu.hil_control_mailbox == NULL) || (ecu.hil_plant_queue == NULL) ||
       (ecu.hil_tx_queue == NULL) || (ecu.hil_rx_stream == NULL) ||
+      (ecu.crash_command_queue == NULL) ||
       (ecu.state_mutex == NULL) || (ecu.events == NULL) ||
       (ecu.slip_hold_timer == NULL))
   {
@@ -307,9 +424,11 @@ bool TractionEcu_Create(FDCAN_HandleTypeDef *can_handle)
       create_task(DiagnosticsTask, "tDiagnostics", 256U, PRIO_DIAG, ECU_TASK_DIAGNOSTICS) &&
       create_task(HilRxTask, "tHilRx", 256U, PRIO_HIL_RX, ECU_TASK_HIL_RX) &&
       create_task(HilControlTask, "tHilCtrl", 192U, PRIO_HIL_CTRL, ECU_TASK_HIL_CTRL) &&
-      create_task(HilTxTask, "tHilTx", 192U, PRIO_HIL_TX, ECU_TASK_HIL_TX);
+      create_task(HilTxTask, "tHilTx", 192U, PRIO_HIL_TX, ECU_TASK_HIL_TX) &&
+      create_task(CrashTask, "tCrash", 256U, PRIO_CRASH, ECU_TASK_CRASH);
 
-  if (!tasks_ok || !CanDriver_Init(can_handle, ecu.can_rx_queue, ecu.events))
+  Airbag_Init();
+  if (!tasks_ok || !Mpu6050_Init() || !CanDriver_Init(can_handle, ecu.can_rx_queue, ecu.events))
   {
     ecu.panic_reason = ECU_PANIC_OBJECT_CREATE;
     return false;
@@ -319,6 +438,7 @@ bool TractionEcu_Create(FDCAN_HandleTypeDef *can_handle)
     EcuDiag_RegisterTask((EcuTaskId)i, ecu.tasks[i]);
   }
 
+  Mpu6050_BindTask(ecu.tasks[ECU_TASK_CRASH], CRASH_NOTIFY_BLOCK);
   CanDriver_BindTasks(ecu.tasks[ECU_TASK_CAN_TX], ecu.tasks[ECU_TASK_SAFETY]);
   return true;
 }
@@ -479,7 +599,8 @@ static void ControlTask(void *argument)
       .data_valid = wheel_valid &&
                     (wheel_age <= pdMS_TO_TICKS(WHEEL_DATA_TIMEOUT_MS)),
       .force_failsafe = (bits & (ECU_EVT_MANUAL_INHIBIT |
-                                 ECU_EVT_CAN_BUS_OFF)) != 0U,
+                                 ECU_EVT_CAN_BUS_OFF |
+                                 ECU_EVT_CRASH)) != 0U,
       .hold_intervention = (bits & ECU_EVT_SLIP_HOLD) != 0U
     };
 
@@ -665,7 +786,7 @@ static void send_diagnostics(const EcuTaskMetric *metrics)
       sat16(EcuDiag_CyclesToUs(metrics[ECU_TASK_CONTROL].wcet_cycles));
   payload.estimator_wcet_us =
       sat16(EcuDiag_CyclesToUs(metrics[ECU_TASK_ESTIMATOR].wcet_cycles));
-  for (uint32_t i = 0U; i < ECU_TASK_COUNT; ++i)
+  for (uint32_t i = 0U; i < ECU_TASK_REPORTED; ++i)
   {
     payload.stack_high_water[i] = sat16(metrics[i].stack_high_water_words);
   }
@@ -690,7 +811,7 @@ static void send_timing(const EcuTaskMetric *metrics)
   CanDriver_GetBusState(&bus);
 
   EcuTimingPayload timing = {0};
-  for (uint32_t i = 0U; i < ECU_TASK_COUNT; ++i)
+  for (uint32_t i = 0U; i < ECU_TASK_REPORTED; ++i)
   {
     timing.wcet_us[i] = sat16(EcuDiag_CyclesToUs(metrics[i].wcet_cycles));
     timing.release_jitter_us[i] = sat16(metrics[i].max_release_jitter_us);
@@ -732,7 +853,7 @@ static void send_runtime(void)
 static void send_exec(const EcuTaskMetric *metrics)
 {
   EcuExecPayload exec = {0};
-  for (uint32_t i = 0U; i < ECU_TASK_COUNT; ++i)
+  for (uint32_t i = 0U; i < ECU_TASK_REPORTED; ++i)
   {
     uint32_t mean = (metrics[i].activations == 0U) ? 0U :
         (uint32_t)(metrics[i].exec_sum_cycles / metrics[i].activations);
@@ -757,7 +878,7 @@ static void send_exec(const EcuTaskMetric *metrics)
 static void send_counters(const EcuTaskMetric *metrics)
 {
   EcuCountersPayload counters = {0};
-  for (uint32_t i = 0U; i < ECU_TASK_COUNT; ++i)
+  for (uint32_t i = 0U; i < ECU_TASK_REPORTED; ++i)
   {
     uint32_t wait_us = EcuDiag_CyclesToUs(metrics[i].mutex_wait_max_cycles);
     counters.activations[i] = metrics[i].activations;
@@ -777,11 +898,61 @@ static void send_counters(const EcuTaskMetric *metrics)
   queue_hil_message(&message);
 }
 
+/* EXTRA 0x87: called by tDiagnostics (5 Hz) and by tCrash on deployment. */
+static void send_crash(void)
+{
+  MpuStats stats;
+  Mpu6050_GetStats(&stats);
+
+  EcuCrashPayload payload;
+  taskENTER_CRITICAL();
+  payload = crash.status;
+  crash.status.window_peak_cg = 0U;
+  taskEXIT_CRITICAL();
+  payload.who_am_i = stats.who_am_i;
+  payload.i2c_errors = sat16(stats.i2c_errors);
+  payload.fifo_resets = sat16(stats.fifo_resets);
+  payload.samples = stats.samples;
+
+  HilMessage message = {
+    .type = HIL_MSG_CRASH,
+    .sequence = (uint8_t)(ecu.hil_sequence++ & 0xFFU),
+    .length = sizeof(payload)
+  };
+  memcpy(message.payload, &payload, sizeof(payload));
+  queue_hil_message(&message);
+}
+
+static void send_crash_task(const EcuTaskMetric *metrics)
+{
+  const EcuTaskMetric *m = &metrics[ECU_TASK_CRASH];
+  uint32_t mean = (m->activations == 0U) ? 0U :
+                  (uint32_t)(m->exec_sum_cycles / m->activations);
+  EcuCrashTaskPayload payload = {
+    .activations = m->activations,
+    .span_max_us = sat16(EcuDiag_CyclesToUs(m->wcet_cycles)),
+    .exec_max_01us = cycles_to_01us(m->exec_max_cycles),
+    .exec_avg_01us = cycles_to_01us(mean),
+    .response_max_us = sat16(m->response_max_us),
+    .stack_high_water = sat16(m->stack_high_water_words),
+    .cpu_permille = crash_cpu_permille,
+    .mutex_hold_max_01us = cycles_to_01us(m->mutex_hold_max_cycles),
+    .mutex_wait_max_us = sat16(EcuDiag_CyclesToUs(m->mutex_wait_max_cycles))
+  };
+  HilMessage message = {
+    .type = HIL_MSG_CRASH_TASK,
+    .sequence = (uint8_t)(ecu.hil_sequence++ & 0xFFU),
+    .length = sizeof(payload)
+  };
+  memcpy(message.payload, &payload, sizeof(payload));
+  queue_hil_message(&message);
+}
+
 static void update_led(void)
 {
   EventBits_t bits = xEventGroupGetBits(ecu.events);
   if ((bits & (ECU_EVT_FATAL | ECU_EVT_CAN_BUS_OFF |
-               ECU_EVT_SENSOR_STALE)) != 0U)
+               ECU_EVT_SENSOR_STALE | ECU_EVT_CRASH)) != 0U)
   {
     BSP_LED_On(LED_GREEN);
   }
@@ -803,12 +974,22 @@ static void DiagnosticsTask(void *argument)
   TickType_t last_release = xTaskGetTickCount();
   const TickType_t period = pdMS_TO_TICKS(DIAGNOSTICS_PERIOD_MS);
   uint32_t slot = 0U;
+  bool crash_turn = true;
   for (;;)
   {
     vTaskDelayUntil(&last_release, period);
     EcuDiag_RecordRelease(ECU_TASK_DIAGNOSTICS, DIAGNOSTICS_PERIOD_MS * 1000U,
                           last_release);
     uint32_t start = EcuDiag_Begin(ECU_TASK_DIAGNOSTICS);
+
+    if (crash_turn)
+    {
+      crash_turn = false;
+      send_crash();
+      EcuDiag_RecordExecution(ECU_TASK_DIAGNOSTICS, start);
+      continue;
+    }
+    crash_turn = true;
 
     if (slot == 0U)
     {
@@ -838,8 +1019,11 @@ static void DiagnosticsTask(void *argument)
       case 3U:
         send_exec(metrics);
         break;
-      default:
+      case 4U:
         send_counters(metrics);
+        break;
+      default:
+        send_crash_task(metrics);
         break;
     }
     slot = (slot + 1U) % DIAGNOSTICS_SLOTS;
@@ -898,9 +1082,13 @@ static void build_runtime_payload(EcuRuntimePayload *payload)
                      (current[slot] - previous[slot]) : current[slot];
     uint64_t scaled = (window == 0U) ? 0U : ((uint64_t)delta * 1000U) / window;
     uint16_t permille = (scaled > 1000U) ? 1000U : (uint16_t)scaled;
-    if (slot < ECU_TASK_COUNT)
+    if (slot < ECU_TASK_REPORTED)
     {
       payload->task_permille[slot] = permille;
+    }
+    else if (slot == ECU_TASK_CRASH)
+    {
+      crash_cpu_permille = permille;
     }
     else if (slot == ECU_TASK_COUNT)
     {
@@ -968,6 +1156,16 @@ static void HilRxTask(void *argument)
           }
           xEventGroupSetBits(ecu.events, ECU_EVT_HIL_ONLINE);
         }
+        else if ((message.type == HIL_MSG_EVENT) &&
+                 (message.length == sizeof(CrashCommand)))
+        {
+          CrashCommand command;
+          memcpy(&command, message.payload, sizeof(command));
+          if (xQueueSend(ecu.crash_command_queue, &command, 0U) != pdPASS)
+          {
+            ecu.hil_message_losses++;
+          }
+        }
       }
     }
     EcuDiag_RecordExecution(ECU_TASK_HIL_RX, start);
@@ -1030,6 +1228,310 @@ static void HilTxTask(void *argument)
       }
       EcuDiag_RecordExecution(ECU_TASK_HIL_TX, start);
     }
+  }
+}
+
+/* ---------------------------------------------------------------- EXTRA:
+ * airbag function. GY-521 INT (1 kHz) -> ISR notifies every 5 samples ->
+ * tCrash reads the FIFO, runs crash_detect and writes the squib outputs
+ * (LEDs on the bench, never a pyrotechnic load). */
+
+typedef struct
+{
+  GPIO_TypeDef *port;
+  uint16_t pin;
+} AirbagOutput;
+
+/* Index = bit of AIRBAG_*. */
+static const AirbagOutput airbag_outputs[AIRBAG_CHANNELS] = {
+  { GPIOC, GPIO_PIN_0 },     /* driver */
+  { GPIOC, GPIO_PIN_1 },     /* passenger */
+  { GPIOC, GPIO_PIN_2 },     /* left side + curtain */
+  { GPIOC, GPIO_PIN_3 },     /* right side + curtain */
+  { GPIOB, GPIO_PIN_0 }      /* belt pretensioner */
+};
+
+static void airbag_write(uint8_t mask)
+{
+  for (uint32_t i = 0U; i < AIRBAG_CHANNELS; ++i)
+  {
+    HAL_GPIO_WritePin(airbag_outputs[i].port, airbag_outputs[i].pin,
+                      ((mask & (1U << i)) != 0U) ? GPIO_PIN_SET
+                                                 : GPIO_PIN_RESET);
+  }
+}
+
+static void Airbag_Init(void)
+{
+  airbag_write(0U);
+  for (uint32_t i = 0U; i < AIRBAG_CHANNELS; ++i)
+  {
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = airbag_outputs[i].pin;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(airbag_outputs[i].port, &gpio);
+  }
+  memset(&crash, 0, sizeof(crash));
+  CrashDetect_Init(&crash.detector);
+}
+
+static int16_t to_i16(float value)
+{
+  if (value > 32767.0F)
+  {
+    return 32767;
+  }
+  return (value < -32768.0F) ? (int16_t)-32768 : (int16_t)value;
+}
+
+static void crash_update_arming(TickType_t now)
+{
+  bool moving = false;
+  if (state_lock(ECU_TASK_CRASH))
+  {
+    /* Read under the mutex: a tick taken before it could be older than
+     * last_wheel_tick and the age would wrap. */
+    now = xTaskGetTickCount();
+    crash.speed_mps = ecu.vehicle.estimated.vehicle_speed_mps;
+    crash.speed_valid = ecu.vehicle.wheel_valid &&
+                        ((now - ecu.vehicle.last_wheel_tick) <=
+                         pdMS_TO_TICKS(WHEEL_DATA_TIMEOUT_MS));
+    state_unlock(ECU_TASK_CRASH);
+    moving = crash.speed_valid && (crash.speed_mps >= CRASH_ARM_SPEED_MPS);
+  }
+  if (moving)
+  {
+    crash.last_armed = now;
+    crash.ever_armed = true;
+  }
+  crash.armed = crash.ever_armed &&
+                ((now - crash.last_armed) <= pdMS_TO_TICKS(CRASH_ARM_HOLD_MS));
+  if (!crash.armed)
+  {
+    crash.ever_armed = false;          /* no false arming at tick wrap */
+  }
+}
+
+static void crash_handle_command(void)
+{
+  CrashCommand command;
+  if (xQueueReceive(ecu.crash_command_queue, &command, 0U) != pdPASS)
+  {
+    return;
+  }
+  if ((command.kind == CRASH_CMD_TEST_PULSE) && (command.duration_ms >= 1U) &&
+      (command.duration_ms <= CRASH_WINDOW_MS))
+  {
+    crash.pulse = command;
+    crash.pulse_sample = 0U;
+    crash.pulse_active = true;
+  }
+  else if ((command.kind == CRASH_CMD_REARM) && crash.speed_valid &&
+           (crash.speed_mps < CRASH_REARM_SPEED_MPS))
+  {
+    airbag_write(0U);
+    taskENTER_CRITICAL();
+    crash.status.deployed_mask = 0U;
+    crash.status.directions = 0U;
+    crash.status.flags = 0U;
+    taskEXIT_CRITICAL();
+    crash.pulse_active = false;
+    CrashDetect_Init(&crash.detector);
+    (void)xEventGroupClearBits(ecu.events, ECU_EVT_CRASH);
+  }
+}
+
+/* Half-sine test pulse, one value per 1 kHz sample. */
+static float crash_pulse_shape(void)
+{
+  if (!crash.pulse_active)
+  {
+    return 0.0F;
+  }
+  float phase = ((float)crash.pulse_sample + 0.5F) /
+                (float)crash.pulse.duration_ms;
+  crash.pulse_sample++;
+  if (crash.pulse_sample >= crash.pulse.duration_ms)
+  {
+    crash.pulse_active = false;
+  }
+  /* 4p(1-p): parabola within 6 % of a half sine, without sinf(). */
+  return 4.0F * phase * (1.0F - phase);
+}
+
+static void crash_process_sample(const MpuSample *sample)
+{
+  float shape = crash_pulse_shape();
+  float inject_x = shape * (float)crash.pulse.ax_cg * 0.01F;
+  float inject_y = shape * (float)crash.pulse.ay_cg * 0.01F;
+  float ax = (float)sample->x / MPU_LSB_PER_G;
+  float ay = (float)sample->y / MPU_LSB_PER_G;
+
+  if (!crash.detector.in_event)
+  {
+    crash.pulse_in_event = false;
+  }
+  if (shape > 0.0F)
+  {
+    crash.pulse_in_event = true;
+  }
+  CrashDecision decision = CrashDetect_Step(&crash.detector, ax, ay,
+                                            inject_x, inject_y);
+
+  float x = ax - crash.detector.baseline_x_g + inject_x;
+  float y = ay - crash.detector.baseline_y_g + inject_y;
+  float ax_abs = (x < 0.0F) ? -x : x;
+  float ay_abs = (y < 0.0F) ? -y : y;
+  uint16_t peak_cg = sat16((uint32_t)(100.0F * ((ax_abs > ay_abs) ? ax_abs
+                                                                   : ay_abs)));
+  taskENTER_CRITICAL();
+  crash.status.accel_mg[0] = to_i16(1000.0F * (ax + inject_x));
+  crash.status.accel_mg[1] = to_i16(1000.0F * (ay + inject_y));
+  crash.status.accel_mg[2] = to_i16(1000.0F * (float)sample->z / MPU_LSB_PER_G);
+  if (peak_cg > crash.status.window_peak_cg)
+  {
+    crash.status.window_peak_cg = peak_cg;
+  }
+  taskEXIT_CRITICAL();
+
+  bool deployed = (crash.status.flags & CRASH_FLAG_DEPLOYED) != 0U;
+  if ((decision.result == CRASH_NONE) || deployed)
+  {
+    return;
+  }
+
+  uint8_t mask = 0U;
+  uint16_t latency_us = 0U;
+  if ((decision.result == CRASH_TRIGGER) && crash.armed)
+  {
+    mask = CrashDetect_AirbagsFor(decision.directions);
+    airbag_write(mask);
+    latency_us = sat16(EcuDiag_NowUs() - crash.block_isr_us);
+    (void)xEventGroupSetBits(ecu.events, ECU_EVT_CRASH);
+  }
+
+  taskENTER_CRITICAL();
+  crash.status.event_peak_cg = sat16((uint32_t)(decision.peak_g * 100.0F));
+  crash.status.event_dvx_mmps = to_i16(decision.delta_vx_mps * 1000.0F);
+  crash.status.event_dvy_mmps = to_i16(decision.delta_vy_mps * 1000.0F);
+  crash.status.event_ms = sat16(decision.elapsed_ms);
+  if (decision.result == CRASH_EVENT_REJECTED)
+  {
+    crash.status.rejected_events++;
+  }
+  else if (!crash.armed)
+  {
+    crash.status.unarmed_events++;
+  }
+  else
+  {
+    crash.status.deployments++;
+    crash.status.deployed_mask = mask;
+    crash.status.directions = decision.directions;
+    crash.status.deploy_latency_us = latency_us;
+    crash.status.flags |= CRASH_FLAG_DEPLOYED;
+    if (crash.pulse_in_event)
+    {
+      crash.status.flags |= CRASH_FLAG_TEST_PULSE;
+    }
+  }
+  taskEXIT_CRITICAL();
+  if (mask != 0U)
+  {
+    send_crash();
+  }
+}
+
+static void crash_update_status(CrashSensorState sensor)
+{
+  taskENTER_CRITICAL();
+  crash.status.sensor_state = (uint8_t)sensor;
+  uint8_t flags = crash.status.flags &
+                  (uint8_t)~(CRASH_FLAG_ARMED | CRASH_FLAG_IN_EVENT);
+  flags |= crash.armed ? CRASH_FLAG_ARMED : 0U;
+  flags |= crash.detector.in_event ? CRASH_FLAG_IN_EVENT : 0U;
+  crash.status.flags = flags;
+  taskEXIT_CRITICAL();
+}
+
+static void CrashTask(void *argument)
+{
+  (void)argument;
+  static const MpuSample still = {0};
+  MpuSample samples[MPU_MAX_SAMPLES];
+  CrashSensorState sensor = CRASH_SENSOR_ABSENT;
+
+  for (;;)
+  {
+    uint32_t bits = 0U;
+    TickType_t timeout = (sensor == CRASH_SENSOR_OK) ?
+                         pdMS_TO_TICKS(CRASH_INT_TIMEOUT_MS) :
+                         pdMS_TO_TICKS(CRASH_POLL_MS);
+    bool notified = xTaskNotifyWait(0U, UINT32_MAX, &bits, timeout) == pdTRUE;
+    TickType_t now = xTaskGetTickCount();
+
+    /* Probe outside the measured job: it sleeps and only runs while there
+     * is no sensor (cable off), never with the airbag function active. */
+    if (!crash.sensor_present && !crash.pulse_active &&
+        (!crash.probed ||
+         ((now - crash.last_probe) >= pdMS_TO_TICKS(CRASH_PROBE_PERIOD_MS))))
+    {
+      crash.probed = true;
+      crash.sensor_present = Mpu6050_Configure();
+      crash.last_probe = xTaskGetTickCount();
+      crash.read_errors = 0U;
+      if (crash.sensor_present)
+      {
+        sensor = CRASH_SENSOR_OK;
+        CrashDetect_Init(&crash.detector);
+        continue;
+      }
+    }
+
+    uint32_t start = EcuDiag_Begin(ECU_TASK_CRASH);
+    if (notified)
+    {
+      crash.block_isr_us = Mpu6050_LastBlockIsrUs();
+      EcuDiag_SetReleaseUs(ECU_TASK_CRASH, crash.block_isr_us);
+    }
+    else
+    {
+      crash.block_isr_us = EcuDiag_NowUs();
+    }
+    crash_update_arming(now);
+    crash_handle_command();
+
+    size_t count = 0U;
+    if (crash.sensor_present)
+    {
+      sensor = notified ? CRASH_SENSOR_OK : CRASH_SENSOR_NO_INT;
+      if (Mpu6050_ReadFifo(samples, MPU_MAX_SAMPLES, &count))
+      {
+        crash.read_errors = 0U;
+      }
+      else if (++crash.read_errors >= CRASH_MAX_READ_ERRORS)
+      {
+        crash.sensor_present = false;
+        sensor = CRASH_SENSOR_ABSENT;
+        CrashDetect_Init(&crash.detector);
+      }
+      for (size_t i = 0U; i < count; ++i)
+      {
+        crash_process_sample(&samples[i]);
+      }
+    }
+    else
+    {
+      /* No sensor: still samples, so the test pulse works on its own. */
+      for (uint32_t i = 0U; i < MPU_BLOCK_SAMPLES; ++i)
+      {
+        crash_process_sample(&still);
+      }
+    }
+    crash_update_status(sensor);
+    EcuDiag_RecordExecution(ECU_TASK_CRASH, start);
   }
 }
 

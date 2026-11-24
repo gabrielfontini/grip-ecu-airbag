@@ -15,6 +15,9 @@ MSG_TIMING = 0x83
 MSG_RUNTIME = 0x84
 MSG_EXEC = 0x85
 MSG_EXEC_COUNTERS = 0x86
+MSG_EVENT = 0x02             # extra: crash test pulse / rearm (PC -> ECU)
+MSG_CRASH = 0x87             # extra: airbag status
+MSG_CRASH_TASK = 0x88        # extra: tCrash measurements
 TASK_NAMES = ("tCanRx", "tEstimator", "tTractionCtrl", "tCanTx", "tSafety",
               "tDiagnostics", "tHilRx", "tHilCtrl", "tHilTx")
 
@@ -42,6 +45,16 @@ def encode_plant_state(vehicle_speed_mps: float, driven_wheel_speed_mps: float,
                           driver_demand_pct, engine_torque_pct, road_friction,
                           flags, sequence)
     return encode(MSG_PLANT_STATE, sequence, payload)
+
+
+CRASH_CMD_TEST_PULSE, CRASH_CMD_REARM = 1, 2
+
+
+def encode_crash_command(kind: int, sequence: int, duration_ms: int = 0,
+                         ax_g: float = 0.0, ay_g: float = 0.0) -> bytes:
+    payload = struct.pack("<BBhh", kind, duration_ms,
+                          round(ax_g * 100.0), round(ay_g * 100.0))
+    return encode(MSG_EVENT, sequence, payload)
 
 
 @dataclass
@@ -191,7 +204,46 @@ def decode_counters(message: HilMessage) -> dict[str, object] | None:
     }
 
 
+SENSOR_STATES = ("absent", "ok", "no_int")
+
+
+def decode_crash(message: HilMessage) -> dict[str, object] | None:
+    """0x87: airbag status (firmware EcuCrashPayload)."""
+    if message.message_type != MSG_CRASH or len(message.payload) != 38:
+        return None
+    v = struct.unpack("<6B3h2H2h7HI", message.payload)
+    return {
+        "sensor": SENSOR_STATES[v[0]] if v[0] < len(SENSOR_STATES) else str(v[0]),
+        "who_am_i": v[1],
+        "armed": bool(v[2] & 1), "deployed": bool(v[2] & 2),
+        "test_pulse": bool(v[2] & 4), "in_event": bool(v[2] & 8),
+        "deployed_mask": v[3], "directions": v[4],
+        "accel_g": [v[6] / 1000.0, v[7] / 1000.0, v[8] / 1000.0],
+        "window_peak_g": v[9] / 100.0, "event_peak_g": v[10] / 100.0,
+        "event_dv_mps": [v[11] / 1000.0, v[12] / 1000.0],
+        "event_ms": v[13], "deploy_latency_us": v[14],
+        "rejected_events": v[15], "unarmed_events": v[16], "deployments": v[17],
+        "i2c_errors": v[18], "fifo_resets": v[19], "samples": v[20],
+    }
+
+
+def decode_crash_task(message: HilMessage) -> dict[str, object] | None:
+    """0x88: tCrash figures, same meaning as 0x82-0x86 for the other tasks."""
+    if message.message_type != MSG_CRASH_TASK or len(message.payload) != 20:
+        return None
+    v = struct.unpack("<I8H", message.payload)
+    return {
+        "name": "tCrash", "activations": v[0], "wcet_us": v[1],
+        "exec_max_us": v[2] / 10.0, "exec_avg_us": v[3] / 10.0,
+        "response_max_us": v[4], "stack_high_water": v[5],
+        "cpu_pct": v[6] / 10.0, "mutex_hold_max_us": v[7] / 10.0,
+        "mutex_wait_max_us": v[8],
+    }
+
+
 DECODERS = {
+    MSG_CRASH: ("crash", decode_crash),
+    MSG_CRASH_TASK: ("crash_task", decode_crash_task),
     MSG_DIAGNOSTICS: ("diagnostics", decode_diagnostics),
     MSG_TIMING: ("timing", decode_timing),
     MSG_RUNTIME: ("runtime", decode_runtime),

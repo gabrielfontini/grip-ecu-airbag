@@ -22,6 +22,7 @@
 #include "stm32g4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "mpu6050_driver.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -217,6 +218,22 @@ void TIM6_DAC_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/* EXTRA (airbag): GY-521 INT pin and I2C3, see mpu6050_driver.c. */
+void EXTI9_5_IRQHandler(void)
+{
+  Mpu6050_ExtiIrq();
+}
+
+void I2C3_EV_IRQHandler(void)
+{
+  Mpu6050_I2cEventIrq();
+}
+
+void I2C3_ER_IRQHandler(void)
+{
+  Mpu6050_I2cErrorIrq();
+}
 
 /**
   * @brief This function handles LPUART1 global interrupt.

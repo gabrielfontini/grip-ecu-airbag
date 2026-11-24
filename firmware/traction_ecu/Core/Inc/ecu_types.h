@@ -63,7 +63,8 @@ enum
   ECU_EVT_MANUAL_INHIBIT = (1UL << 4),
   ECU_EVT_SENSOR_STALE = (1UL << 5),
   ECU_EVT_CAN_BUS_OFF = (1UL << 6),
-  ECU_EVT_FATAL = (1UL << 7)
+  ECU_EVT_FATAL = (1UL << 7),
+  ECU_EVT_CRASH = (1UL << 8)        /* EXTRA: airbag deployed, torque 0 % */
 };
 
 #endif

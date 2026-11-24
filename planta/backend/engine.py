@@ -13,7 +13,7 @@ from typing import Any, TextIO
 
 from .dynamics import PROFILES, SCENARIOS, VehicleModel, clamp
 from .io_adapters import SerialHilAdapter, SocketCanAdapter
-from . import j1939
+from . import hil_protocol, j1939
 
 STEP_S = 0.010
 HRW_PERIOD_S = 0.020
@@ -32,8 +32,34 @@ ECU_EVT_TC_ACTIVE = 1 << 2
 ECU_EVT_MANUAL_INHIBIT = 1 << 4
 ECU_EVT_SENSOR_STALE = 1 << 5
 ECU_EVT_CAN_BUS_OFF = 1 << 6
+ECU_EVT_CRASH = 1 << 8
 HIL_LIMIT_ACTIVE = (ECU_EVT_TC_ACTIVE | ECU_EVT_MANUAL_INHIBIT |
-                    ECU_EVT_SENSOR_STALE | ECU_EVT_CAN_BUS_OFF)
+                    ECU_EVT_SENSOR_STALE | ECU_EVT_CAN_BUS_OFF |
+                    ECU_EVT_CRASH)
+
+# Extra (airbag): bits of 0x87 and the bench test pulses sent in 0x02.
+AIRBAGS = {1: "motorista", 2: "passageiro", 4: "lateral/cortina esquerda",
+           8: "lateral/cortina direita", 16: "pré-tensionador do cinto"}
+CRASH_DIRECTIONS = {1: "frontal", 2: "traseira", 4: "lateral esquerda",
+                    8: "lateral direita"}
+# kind: (ax peak g, ay peak g, duration ms, directions, airbags). X forward,
+# Y left: the car is accelerated away from the hit side.
+CRASH_PULSES: dict[str, tuple[float, float, int, int, int]] = {
+    "front": (-12.0, 0.0, 20, 1, 3),
+    "rear": (12.0, 0.0, 20, 2, 16),
+    "left": (0.0, -12.0, 20, 4, 4),
+    "right": (0.0, 12.0, 20, 8, 8),
+    "oblique": (-9.0, -9.0, 20, 5, 7),
+    "bump": (-10.0, 0.0, 3, 0, 0),
+}
+CRASH_ARM_KPH = 10.0         # same threshold as the firmware
+REARM_RETRY_S = 0.100
+REARM_WINDOW_S = 2.0
+
+
+def bit_names(mask: int, names: dict[int, str]) -> str:
+    return ", ".join(name for bit, name in names.items() if mask & bit) or "nenhum"
+
 
 # Classical CAN, 29-bit ID, 8 data bytes: 131 bits + ~10% worst-case stuffing.
 EXT_FRAME_BITS = 144
@@ -43,7 +69,7 @@ CSV_FIELDS = (
     "t_s", "source", "speed_kph", "fl_kph", "fr_kph", "rl_kph", "rr_kph",
     "slip_rl_pct", "slip_rr_pct", "throttle_pct", "torque_limit_pct",
     "actual_torque_pct", "tc_active", "plant_flags", "tsc1_age_ms",
-    "tyre_rl_c", "tyre_rr_c", "road_mu",
+    "tyre_rl_c", "tyre_rr_c", "road_mu", "crashed",
 )
 
 
@@ -131,6 +157,9 @@ class SimulationEngine:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._previous_tc = False
+        self._virtual_crash: dict[str, Any] = {}
+        self._crash_seen: dict[str, Any] = {}
+        self._rearm_until = self._next_rearm = 0.0
         self._previous_overheat = False
         self._no_ecu_reported = False
         self._next_hrw = self._next_eec1 = self._next_ebc2 = 0.0
@@ -321,6 +350,7 @@ class SimulationEngine:
         else:
             self.model.step(STEP_S)
 
+        self._update_crash(now)
         snapshot = self.model.snapshot()
         self._send_vehicle_can(now, snapshot)
         if not self.hardware and self.model.running:
@@ -347,6 +377,78 @@ class SimulationEngine:
             self._write_csv(now, snapshot)
         self._raise_alerts(snapshot)
 
+    # ------------------------------------------------------ extra: airbag
+
+    def crash_status(self) -> dict[str, Any]:
+        """0x87 from the NUCLEO, or the stand-in of the virtual ECU."""
+        if self.hil.connected:
+            return dict(self.hil.last_crash)
+        if not self._virtual_crash:
+            self._virtual_crash = {
+                "sensor": "virtual", "who_am_i": 0, "armed": False, "deployed": False,
+                "test_pulse": False, "in_event": False, "deployed_mask": 0,
+                "directions": 0, "accel_g": [0.0, 0.0, 1.0], "window_peak_g": 0.0,
+                "event_peak_g": 0.0, "event_dv_mps": [0.0, 0.0], "event_ms": 0,
+                "deploy_latency_us": 0, "rejected_events": 0, "unarmed_events": 0,
+                "deployments": 0, "i2c_errors": 0, "fifo_resets": 0, "samples": 0}
+        status = self._virtual_crash
+        status["armed"] = self.model.vehicle_speed_mps * 3.6 >= CRASH_ARM_KPH
+        return dict(status)
+
+    def inject_crash(self, kind: str) -> None:
+        if kind not in CRASH_PULSES:
+            raise ValueError(f"unknown crash: {kind}")
+        ax, ay, duration, directions, airbags = CRASH_PULSES[kind]
+        if self.hil.connected:
+            self.hil.send_crash_command(hil_protocol.CRASH_CMD_TEST_PULSE,
+                                        duration, ax, ay)
+            return
+        armed = self.crash_status()["armed"]
+        status = self._virtual_crash
+        status["event_peak_g"] = max(abs(ax), abs(ay))
+        if not airbags:
+            status["rejected_events"] += 1
+        elif not armed:
+            status["unarmed_events"] += 1
+        elif not status["deployed"]:
+            status.update(deployed=True, test_pulse=True, deployed_mask=airbags,
+                          directions=directions)
+            status["deployments"] += 1
+
+    def rearm_crash(self) -> None:
+        if self.hil.connected:
+            # The ECU only accepts it with the car stopped; retry for a while.
+            self._rearm_until = time.monotonic() + REARM_WINDOW_S
+        elif self._virtual_crash:
+            self._virtual_crash.update(deployed=False, deployed_mask=0, directions=0,
+                                       test_pulse=False)
+
+    def _update_crash(self, now: float) -> None:
+        status = self.crash_status()
+        if not status:
+            return
+        seen, self._crash_seen = self._crash_seen, status
+        if status["deployed"] and now < self._rearm_until and now >= self._next_rearm:
+            self._next_rearm = now + REARM_RETRY_S
+            self.hil.send_crash_command(hil_protocol.CRASH_CMD_REARM)
+        if status["deployed"] and not seen.get("deployed"):
+            self.model.crash()
+            source = "pulso de teste" if status["test_pulse"] else "acelerômetro"
+            self._alert("critical",
+                        f"Colisão {bit_names(status['directions'], CRASH_DIRECTIONS)}",
+                        f"Airbags: {bit_names(status['deployed_mask'], AIRBAGS)} · "
+                        f"{status['event_peak_g']:.1f} g · {source}.")
+        elif seen.get("deployed") and not status["deployed"]:
+            self._rearm_until = 0.0
+            self.model.clear_crash()
+            self._alert("success", "Airbags rearmados", "Torque liberado pela ECU.")
+        if seen and status["rejected_events"] > seen["rejected_events"]:
+            self._alert("info", "Impacto sem disparo",
+                        f"Pico {status['event_peak_g']:.1f} g abaixo do critério de ΔV.")
+        if seen and status["unarmed_events"] > seen["unarmed_events"]:
+            self._alert("warning", "Impacto com airbag desarmado",
+                        "Veículo abaixo de 10 km/h: nada disparado.")
+
     def _write_csv(self, now: float, snapshot: dict[str, Any]) -> None:
         wheels = snapshot["wheels"]
         age = self.tsc1.age(now)
@@ -359,7 +461,7 @@ class SimulationEngine:
             f"{snapshot['actual_torque_pct']:.1f}", int(snapshot["control_active"]),
             snapshot["plant_flags"], "" if age == float("inf") else f"{age * 1000.0:.1f}",
             f"{wheels[2]['temperature_c']:.1f}", f"{wheels[3]['temperature_c']:.1f}",
-            f"{snapshot['road_friction']:.2f}",
+            f"{snapshot['road_friction']:.2f}", int(snapshot["crashed"]),
         ))
 
     def _raise_alerts(self, snapshot: dict[str, Any]) -> None:
@@ -401,9 +503,17 @@ class SimulationEngine:
             elif action == "pause":
                 self.model.running = False
             elif action == "reset":
+                deployed = bool(self.crash_status().get("deployed"))
                 self.model.reset()
                 self.history.clear()
+                if deployed:         # stays parked until the ECU rearms
+                    self.model.crash()
+                    self.rearm_crash()
                 self._alert("info", "Sessão reiniciada", "Estado dinâmico e histórico zerados.")
+            elif action == "crash":
+                self.inject_crash(str(payload.get("kind", "front")))
+            elif action == "rearm":
+                self.rearm_crash()
             elif action == "inject_slip":
                 self.model.inject_slip(float(payload.get("duration_s", 1.8)))
                 self._alert("warning", "Evento esporádico: placa de baixo μ",
@@ -458,6 +568,8 @@ class SimulationEngine:
                 "ecu_runtime": self.hil.last_runtime,
                 "ecu_exec": self.hil.last_exec,
                 "ecu_counters": self.hil.last_counters,
+                "crash": self.crash_status(),
+                "ecu_crash_task": self.hil.last_crash_task,
                 "link": self.link,
                 "hil_e2e": self.hil.e2e_stats(),
                 "hil_stats": {
@@ -505,5 +617,7 @@ class SimulationEngine:
                              "timing": self.hil.last_timing,
                              "runtime": self.hil.last_runtime,
                              "exec": self.hil.last_exec,
-                             "counters": self.hil.last_counters},
+                             "counters": self.hil.last_counters,
+                             "crash": self.hil.last_crash,
+                             "crash_task": self.hil.last_crash_task},
             }

@@ -55,6 +55,7 @@ export class Stage {
     this.pulses = [];
     this.lastPulse = 0;
     this.prevLowMu = false;
+    this.crash = { active: false, t: 0, dirs: 0, mask: 0 };   // extra: airbag
     this.resize();
     new ResizeObserver(() => this.resize()).observe(canvas);
   }
@@ -119,7 +120,114 @@ export class Stage {
     this.prevLowMu = lowMu;
     this.patches = this.patches.filter((p) => p.to > this.distance - VIEW_M);
 
+    this.updateCrash(dt, s);
     this.updateParticles(dt, s);
+  }
+
+  // ------------------------------------------------------- extra: airbag
+  updateCrash(dt, s) {
+    const c = s.crash || {};
+    if (c.deployed && !this.crash.active) {
+      this.crash = { active: true, t: 0, dirs: c.directions, mask: c.deployed_mask };
+      this.spawnDebris();
+    } else if (!c.deployed) {
+      this.crash.active = false;
+      this.crash.t = 0;
+    }
+    if (this.crash.active) this.crash.t += dt;
+  }
+
+  // unit vectors (screen, nose up) from the car centre to each hit side
+  hitVectors() {
+    return [[1, 0, -1], [2, 0, 1], [4, -1, 0], [8, 1, 0]]
+      .filter(([bit]) => this.crash.dirs & bit).map(([, x, y]) => [x, y]);
+  }
+
+  hitPoint(x, y) {
+    const g = this.carGeometry();
+    return { x: this.w / 2 + x * (g.width / 2) * this.ppm, y: this.h * 0.56 + y * (g.length / 2) * this.ppm };
+  }
+
+  spawnDebris() {
+    for (const [x, y] of this.hitVectors()) {
+      const p = this.hitPoint(x, y);
+      for (let n = 0; n < 45; n++) {
+        const a = Math.atan2(y, x) + (Math.random() - 0.5) * 2.4;
+        const v = 80 + Math.random() * 320;
+        this.particles.push({
+          kind: n % 3 ? 'debris' : 'smoke', x: p.x, y: p.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+          r: n % 3 ? 1.5 + Math.random() * 2.5 : 7, life: 0, max: 0.5 + Math.random() * 0.9, heat: 60,
+        });
+      }
+    }
+  }
+
+  // Car frame (centre, nose up), metres: where each airbag inflates.
+  drawAirbags() {
+    const { active, t, mask } = this.crash;
+    if (!active) return;
+    const ctx = this.ctx;
+    const p = this.ppm;
+    const W = this.carGeometry().width / 2;
+    const k = clamp(t / 0.12, 0, 1);
+    const grow = k * (1 + 0.15 * Math.sin(Math.min(t, 0.5) * 24) * Math.exp(-t * 8));
+    const bags = [
+      [1, -W * 0.34, -0.55, W * 0.34, 0.3], [2, W * 0.34, -0.55, W * 0.34, 0.3],
+      [4, -W * 0.8, 0.15, W * 0.2, 0.85], [8, W * 0.8, 0.15, W * 0.2, 0.85],
+    ];
+    ctx.shadowColor = 'rgba(255, 255, 255, 0.8)';
+    ctx.shadowBlur = 14;
+    for (const [bit, x, y, rx, ry] of bags) {
+      if (!(mask & bit)) continue;
+      ctx.fillStyle = 'rgba(245, 248, 252, 0.96)';
+      ctx.strokeStyle = 'rgba(120, 140, 160, 0.9)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(x * p, y * p, rx * p * grow, ry * p * grow, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+    if (mask & 16) {                       // belt pretensioner: belts pull tight
+      ctx.strokeStyle = `rgba(251, 191, 36, ${0.6 + 0.4 * Math.sin(this.time * 10)})`;
+      ctx.lineWidth = 3;
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo((side * W * 0.34 - 0.16) * p, -0.2 * p);
+        ctx.lineTo((side * W * 0.34 + 0.16 * k) * p, (-0.2 + 0.55 * k) * p);
+        ctx.stroke();
+      }
+    }
+  }
+
+  drawImpact() {
+    const { active, t } = this.crash;
+    if (!active) return;
+    const ctx = this.ctx;
+    for (const [x, y] of this.hitVectors()) {
+      const p = this.hitPoint(x, y);
+      if (t < 0.7) {                       // shock wave
+        ctx.strokeStyle = `rgba(255, 120, 60, ${0.9 * (1 - t / 0.7)})`;
+        ctx.lineWidth = 5 * (1 - t / 0.7) + 1;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, (0.3 + t * 5) * this.ppm, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      // arrow that keeps showing which side was hit
+      const gap = 22 + 5 * Math.sin(this.time * 6);
+      const tip = { x: p.x + x * gap, y: p.y + y * gap };
+      ctx.fillStyle = '#ff4d5e';
+      ctx.beginPath();
+      ctx.moveTo(tip.x, tip.y);
+      ctx.lineTo(tip.x + x * 26 - y * 15, tip.y + y * 26 + x * 15);
+      ctx.lineTo(tip.x + x * 26 + y * 15, tip.y + y * 26 - x * 15);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (t < 0.18) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${0.55 * (1 - t / 0.18)})`;
+      ctx.fillRect(0, 0, this.w, this.h);
+    }
   }
 
   carGeometry() {
@@ -196,7 +304,7 @@ export class Stage {
       p.life += dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      p.r += (p.kind === 'smoke' ? 26 : p.kind === 'steam' ? 14 : 4) * dt;
+      p.r += (p.kind === 'debris' ? 0 : p.kind === 'smoke' ? 26 : p.kind === 'steam' ? 14 : 4) * dt;
     }
     this.particles = this.particles.filter((p) => p.life < p.max && p.y < this.h + 80);
 
@@ -231,7 +339,8 @@ export class Stage {
     ctx.clearRect(0, 0, w, h);
     if (!this.state) return;
     const v = this.view;
-    const shake = clamp(Math.max(...v.slip) - 0.15, 0, 0.5) * 6;
+    const hit = this.crash.active ? Math.max(0, 1 - this.crash.t / 0.6) : 0;
+    const shake = clamp(Math.max(...v.slip) - 0.15, 0, 0.5) * 6 + hit * 22;
     ctx.save();
     ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
     this.drawRoad();
@@ -239,7 +348,8 @@ export class Stage {
     this.drawParticles(['spray', 'smoke']);
     this.drawPulses();
     this.drawCar();
-    this.drawParticles(['flame', 'steam']);
+    this.drawParticles(['flame', 'steam', 'debris']);
+    this.drawImpact();
     this.drawRain();
     ctx.restore();
     this.drawVignette();
@@ -430,6 +540,8 @@ export class Stage {
         ctx.fillStyle = `rgba(${g}, ${g}, ${g + 8}, ${0.32 * (1 - k)})`;
       } else if (p.kind === 'spray') {
         ctx.fillStyle = `rgba(190, 220, 255, ${0.5 * (1 - k)})`;
+      } else if (p.kind === 'debris') {
+        ctx.fillStyle = `rgba(255, 190, 120, ${1 - k})`;
       } else if (p.kind === 'steam') {
         ctx.fillStyle = `rgba(255, 255, 255, ${0.35 * (1 - k)})`;
       } else {
@@ -480,6 +592,7 @@ export class Stage {
     else if (key === 'gt3') this.drawGT(g);
     else this.drawRally(g);
     if (!wheelsUnder) this.drawWheels(g);
+    this.drawAirbags();
 
     // brake lights
     if (v.brake > 2) {

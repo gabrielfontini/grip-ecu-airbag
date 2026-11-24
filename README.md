@@ -35,6 +35,31 @@ jitter, pilhas e uso de CPU medidos na placa.
 | TRACE_CTRL | PB5 | duração da tarefa de controle |
 | TRACE_E2E | PA8 | chegada HRW/EBC2 na ISR → fim do controle |
 
+### Extra: acelerômetro GY-521 e airbags
+
+Fora do contrato do M0 (ver `docs/mudancas.md`). Sem o módulo, a ECU funciona
+igual e o painel mostra "GY-521 ausente".
+
+| GY-521 | NUCLEO | | Airbag (LED + resistor para GND) | NUCLEO |
+|---|---|---|---|---|
+| VCC | 3V3 (CN7-16) | | motorista | PC0 (CN7-38) |
+| GND | GND (CN7-20) | | passageiro | PC1 (CN7-36) |
+| SCL | PC8 (CN10-2) | | lateral/cortina esquerda | PC2 (CN7-35) |
+| SDA | PC9 (CN10-1) | | lateral/cortina direita | PC3 (CN7-37) |
+| INT | PC6 (CN10-4) | | pré-tensionador | PB0 (CN7-34) |
+| AD0 | GND ou aberto | | | |
+
+- Módulo plano, **X apontando para a frente** do carro e Y para a esquerda.
+- **Não use PB8/PB9** (I2C "Arduino"): PB8 é o BOOT0 e o pull-up do módulo faria a
+  placa entrar no bootloader ao ligar.
+- Os airbags são LEDs (330 Ω–1 kΩ); nenhuma carga pirotécnica.
+- Dispara com pico ≥ 3 g **e** ΔV ≥ 0,35 m/s, acima de 10 km/h (limiares de bancada
+  em `Core/Inc/crash_detect.h`). Frontal → motorista + passageiro; lateral → lado
+  atingido; traseira → pré-tensionador; oblíqua → as duas. Depois, torque 0 % até
+  o rearme com o carro parado (ou reset).
+- A I2C3, o EXTI6 e as saídas são configurados no driver
+  (`Core/Src/mpu6050_driver.c`), não no `.ioc`.
+
 ### Ligação com o C3CAN (montagem validada no M2)
 
 Os dois nós usam o mesmo transceiver, o **SN65HVD251 (VP251)**, alimentado em

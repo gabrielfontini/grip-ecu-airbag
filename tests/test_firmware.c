@@ -1,3 +1,4 @@
+#include "crash_detect.h"
 #include "hil_protocol.h"
 #include "j1939_codec.h"
 #include "traction_control.h"
@@ -185,6 +186,80 @@ static void test_hil_protocol(void)
   assert(!completed);
 }
 
+/* Half-sine-like pulse; returns the first non-NONE decision. */
+static CrashDecision crash_pulse(CrashDetector *detector, float ax, float ay,
+                                 uint32_t ms, float tilt_x)
+{
+  CrashDecision first = {0};
+  for (uint32_t i = 0U; i < (ms + 100U); ++i)
+  {
+    float shape = 0.0F;
+    if (i < ms)
+    {
+      float phase = ((float)i + 0.5F) / (float)ms;
+      shape = 4.0F * phase * (1.0F - phase);
+    }
+    CrashDecision d = CrashDetect_Step(detector, tilt_x + ax * shape,
+                                       ay * shape, 0.0F, 0.0F);
+    if ((first.result == CRASH_NONE) && (d.result != CRASH_NONE))
+    {
+      first = d;
+    }
+  }
+  return first;
+}
+
+static void test_crash_detection(void)
+{
+  static const struct
+  {
+    float ax, ay;
+    uint8_t directions, airbags;
+  } hits[] = {
+    { -12.0F, 0.0F, CRASH_DIR_FRONT, AIRBAG_DRIVER | AIRBAG_PASSENGER },
+    { 12.0F, 0.0F, CRASH_DIR_REAR, AIRBAG_PRETENSIONER },
+    { 0.0F, -12.0F, CRASH_DIR_LEFT, AIRBAG_LEFT },
+    { 0.0F, 12.0F, CRASH_DIR_RIGHT, AIRBAG_RIGHT },
+    { -9.0F, -9.0F, CRASH_DIR_FRONT | CRASH_DIR_LEFT,
+      AIRBAG_DRIVER | AIRBAG_PASSENGER | AIRBAG_LEFT },
+    { -12.0F, 2.0F, CRASH_DIR_FRONT, AIRBAG_DRIVER | AIRBAG_PASSENGER },
+  };
+  CrashDetector detector;
+  for (size_t i = 0U; i < (sizeof(hits) / sizeof(hits[0])); ++i)
+  {
+    CrashDetect_Init(&detector);
+    (void)crash_pulse(&detector, 0.0F, 0.0F, 1U, 0.0F);
+    CrashDecision d = crash_pulse(&detector, hits[i].ax, hits[i].ay, 20U, 0.0F);
+    assert(d.result == CRASH_TRIGGER);
+    assert(d.directions == hits[i].directions);
+    assert(CrashDetect_AirbagsFor(d.directions) == hits[i].airbags);
+    assert(d.elapsed_ms <= 20U);
+  }
+
+  /* A knock: high peak, almost no delta-V. */
+  CrashDetect_Init(&detector);
+  (void)crash_pulse(&detector, 0.0F, 0.0F, 1U, 0.0F);
+  assert(crash_pulse(&detector, -10.0F, 0.0F, 3U, 0.0F).result ==
+         CRASH_EVENT_REJECTED);
+  /* A bump: some delta-V, low peak. */
+  assert(crash_pulse(&detector, -2.5F, 0.0F, 40U, 0.0F).result ==
+         CRASH_EVENT_REJECTED);
+  /* Hard braking (1.5 g for 1 s) does not even open an event. */
+  CrashDetect_Init(&detector);
+  (void)crash_pulse(&detector, 0.0F, 0.0F, 1U, 0.0F);
+  assert(crash_pulse(&detector, -1.5F, 0.0F, 1000U, 0.0F).result == CRASH_NONE);
+
+  /* Sensor mounted tilted (0.5 g on X): the baseline removes it. */
+  CrashDetect_Init(&detector);
+  (void)crash_pulse(&detector, 0.0F, 0.0F, 1U, 0.5F);
+  CrashDecision tilted = crash_pulse(&detector, 12.0F, 0.0F, 20U, 0.5F);
+  assert(tilted.result == CRASH_TRIGGER);
+  assert(tilted.directions == CRASH_DIR_REAR);
+  /* The detector is reusable after an event. */
+  assert(crash_pulse(&detector, 0.0F, 12.0F, 20U, 0.5F).directions ==
+         CRASH_DIR_RIGHT);
+}
+
 int main(void)
 {
   test_j1939_identifiers_and_ebc2();
@@ -192,6 +267,7 @@ int main(void)
   test_j1939_high_resolution_wheel_speed();
   test_traction_control();
   test_hil_protocol();
-  puts("OK: traction control, J1939 codec and HIL protocol");
+  test_crash_detection();
+  puts("OK: traction control, J1939 codec, HIL protocol and crash detection");
   return 0;
 }

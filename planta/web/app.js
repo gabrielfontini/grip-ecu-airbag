@@ -115,6 +115,65 @@ function sessionTime(seconds) {
   return `${String(m).padStart(2, '0')}:${(seconds - m * 60).toFixed(3).padStart(6, '0')}`;
 }
 
+// extra: airbag (0x87 / 0x88)
+const BAGS = { 1: 'motorista', 2: 'passageiro', 4: 'lateral esq', 8: 'lateral dir', 16: 'cinto' };
+const HIT = { 1: 'frontal', 2: 'traseira', 4: 'lateral esq', 8: 'lateral dir' };
+const bits = (mask, names) => Object.entries(names).filter(([b]) => mask & b).map(([, n]) => n).join(' + ') || '—';
+const SENSOR = { ok: 'GY-521 ok', absent: 'GY-521 ausente', no_int: 'GY-521 sem INT (PC6)', virtual: 'ECU virtual' };
+let gPeak = 0;
+
+function renderCrash(s, c) {
+  $('rearm').disabled = !c.deployed;
+  if (c.sensor === undefined) return;
+  const sensor = $('crash-sensor');
+  sensor.textContent = `extra · ${SENSOR[c.sensor] ?? c.sensor}`;
+  sensor.style.color = c.sensor === 'absent' || c.sensor === 'no_int' ? 'var(--amber)' : '';
+  $('airbags').innerHTML = Object.entries(BAGS).map(([b, name]) =>
+    `<div class="airbag ${c.deployed_mask & b ? 'on' : ''}"><i></i>${name}</div>`).join('');
+  const state = $('crash-state');
+  state.textContent = c.deployed ? 'DISPARADO' : c.armed ? 'ARMADO' : 'DESARMADO';
+  state.style.color = c.deployed ? 'var(--red)' : c.armed ? 'var(--lime)' : 'var(--muted)';
+  $('crash-peak').textContent = `${fmt(c.event_peak_g, 1)} g`;
+  $('crash-dv').textContent = `${fmt(c.event_dv_mps[0], 2)} / ${fmt(c.event_dv_mps[1], 2)}`;
+  $('crash-lat').textContent = c.deployed ? `${c.event_ms} ms / ${c.deploy_latency_us} µs` : '—';
+  $('crash-rej').textContent = `${c.rejected_events} leves · ${c.unarmed_events} desarm.`;
+  $('crash-i2c').textContent = c.i2c_errors;
+  gPeak = Math.max(c.window_peak_g, gPeak * 0.93);
+  drawG($('g-canvas'), c, gPeak);
+}
+
+// Top view, car nose up: the dot is the accelerometer reading (X up, Y left).
+function drawG(canvas, c, peak) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const size = canvas.clientWidth || 110;
+  if (canvas.width !== Math.round(size * dpr)) canvas.width = canvas.height = Math.round(size * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, size, size);
+  const mid = size / 2;
+  // square-root scale so 1 g tilt and 16 g hits are both readable
+  const radius = (g) => Math.sqrt(Math.min(16, g) / 16) * (mid - 4);
+  ctx.lineWidth = 1;
+  for (const g of [1, 3, 8, 16]) {
+    ctx.strokeStyle = g === 3 ? 'rgba(251, 191, 36, 0.6)' : 'rgba(148, 178, 204, 0.2)';
+    ctx.beginPath(); ctx.arc(mid, mid, radius(g), 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(148, 178, 204, 0.15)';
+  ctx.beginPath(); ctx.moveTo(mid, 4); ctx.lineTo(mid, size - 4); ctx.moveTo(4, mid); ctx.lineTo(size - 4, mid); ctx.stroke();
+  if (peak > 0.3) {
+    ctx.strokeStyle = peak >= 3 ? 'rgba(255, 77, 94, 0.9)' : 'rgba(34, 211, 238, 0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(mid, mid, radius(peak), 0, Math.PI * 2); ctx.stroke();
+  }
+  const [ax, ay] = c.accel_g;
+  const g = Math.hypot(ax, ay);
+  const r = radius(g);
+  const x = mid - (g ? (ay / g) * r : 0);
+  const y = mid - (g ? (ax / g) * r : 0);
+  ctx.fillStyle = g >= 3 ? '#ff4d5e' : '#22d3ee';
+  ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+}
+
 let builtLists = '';
 function buildLists(s) {
   const signature = `${s.scenario.key}|${s.profile.key}`;
@@ -176,12 +235,16 @@ function renderPanels(s) {
   $('hud-slip').textContent = `${fmt(slip, 1)}%`;
   $('slip-fill').style.width = `${Math.min(100, (slip / 30) * 100)}%`;
 
+  const crash = s.crash || {};
+  renderCrash(s, crash);
   const banner = $('banner');
   let text = '';
   let cls = '';
-  if (s.control_source === 'STM32 TIMEOUT') text = 'ECU SEM RESPOSTA · TORQUE SEM LIMITE';
+  if (crash.deployed) text = `COLISÃO ${bits(crash.directions, HIT).toUpperCase()} · AIRBAG ${bits(crash.deployed_mask, BAGS).toUpperCase()}`;
+  else if (s.control_source === 'STM32 TIMEOUT') text = 'ECU SEM RESPOSTA · TORQUE SEM LIMITE';
   else if (s.tyre_overheat) text = 'FALHA FÍSICA · PNEU > 140 °C';
   else if (s.control_active) { text = `CONTROLE DE TRAÇÃO · CORTE ${fmt(Math.max(0, s.throttle_pct - s.actual_torque_pct))}%`; cls = 'tc'; }
+  $('road-tag').hidden = !!crash.deployed;
   banner.hidden = !text;
   banner.textContent = text;
   banner.className = `banner ${cls}`;
@@ -213,6 +276,11 @@ function renderPanels(s) {
       <td>${exec[i] ? exec[i].response_max_us : task.wcet_us}</td><td>${task.jitter_us}</td>
       <td>${cpu[task.name] !== undefined ? fmt(cpu[task.name], 1) : '—'}</td>
       <td class="${stacks[i] !== undefined && stacks[i] < 40 ? 'warn' : ''}">${stacks[i] ?? '—'}</td></tr>`).join('');
+    const ct = s.ecu_crash_task || {};
+    if (ct.name) {
+      $('task-rows').innerHTML += `<tr><td>${ct.name}</td><td>${fmt(ct.exec_max_us, 1)}</td><td>${ct.response_max_us}</td>
+        <td>—</td><td>${fmt(ct.cpu_pct, 1)}</td><td class="${ct.stack_high_water < 40 ? 'warn' : ''}">${ct.stack_high_water}</td></tr>`;
+    }
     $('e2e-max').textContent = `${timing.e2e_latency_us_max} µs`;
     $('deadline-miss').textContent = timing.control_deadline_misses;
     $('bus-ec').textContent = `${timing.can_tec} / ${timing.can_rec}`;
@@ -244,10 +312,12 @@ function renderPanels(s) {
 
 // ------------------------------------------------------------------- input
 document.addEventListener('click', (event) => {
-  const target = event.target.closest('[data-action],[data-scenario],[data-profile],[data-autopilot]');
+  const target = event.target.closest('[data-action],[data-crash],[data-scenario],[data-profile],[data-autopilot]');
   if (!target) return;
   if (target.hasAttribute('data-autopilot')) {
     void command({ autopilot: !(state && state.autopilot) });
+  } else if (target.dataset.crash) {
+    void command({ action: 'crash', kind: target.dataset.crash });
   } else if (target.dataset.action) {
     void command({ action: target.dataset.action, duration_s: 2.0 });
     if (target.dataset.action === 'inject_slip') flashEvent();

@@ -43,6 +43,17 @@ TASKS = ("tCanRx", "tEstimator", "tTractionCtrl", "tCanTx", "tSafety",
 PRIO = {"tCanRx": 10, "tSafety": 9, "tEstimator": 8, "tTractionCtrl": 7,
         "tCanTx": 6, "tHilRx": 5, "tHilCtrl": 4, "tHilTx": 3, "Tmr Svc": 2,
         "tDiagnostics": 1}
+# Extra (airbag): ensaios com a mensagem 0x88 têm a tCrash entre tSafety e
+# tEstimator; os do M2 continuam com a tabela acima.
+PRIO_CRASH = {**PRIO, "tCanRx": 11, "tSafety": 10, "tCrash": 9}
+T_CRASH_US = D_CRASH_US = 5_000
+T_DIAG_CRASH_US = 100_000
+# S da tCrash: leitura do nível da FIFO (5 bytes) + 5 amostras (33 bytes) a
+# 400 kbit/s, 9 bits por byte; o pior caso de 10 amostras dá 63 bytes.
+S_CRASH_US = round((5 + 63) * 9 / 0.4)
+# ISRs do extra: INT do GY-521 a 1 kHz e I2C3 (1 IRQ por byte + TC/STOP).
+CRASH_ISRS = (("EXTI9_5 (INT GY-521)", "6", 1000, 4),
+              ("I2C3 EV (42 IRQs por bloco de 5 ms)", "7", 119, 4))
 ENTRY_SLIP_PCT = 12.0     # limiar de entrada do controle (F2)
 MUTEX_USERS = ("tCanRx", "tSafety", "tEstimator", "tTractionCtrl", "tHilRx", "tHilCtrl")
 
@@ -113,6 +124,26 @@ def task_table(records: dict[str, list[dict]]) -> list[dict]:
             "mutex_wait_max_us": ct.get("mutex_wait_max_us"),
             "stack_words": size, "hwm_words": hwm_min,
             "stack_used_pct": (None if hwm_min is None or not size
+                               else round(100.0 * (size - hwm_min) / size, 1)),
+            "cpu_avg_pct": round(sum(cpu) / len(cpu), 2) if cpu else None,
+            "cpu_max_pct": max(cpu) if cpu else None,
+        })
+    ct = last.get("crash_task")
+    if ct:
+        size = stacks.get("tCrash")
+        hwm_min = min(r["data"]["stack_high_water"] for r in records["crash_task"])
+        cpu = [r["data"]["cpu_pct"] for r in records["crash_task"][1:]]
+        for row in rows:
+            row["prio"] = PRIO_CRASH[row["task"]]
+        rows.append({
+            "task": "tCrash", "prio": PRIO_CRASH["tCrash"],
+            "C_max_us": ct["exec_max_us"], "C_avg_us": ct["exec_avg_us"],
+            "R_max_us": ct["response_max_us"], "span_max_us": ct["wcet_us"],
+            "jitter_us": None, "n": ct["activations"],
+            "mutex_hold_max_us": ct["mutex_hold_max_us"],
+            "mutex_wait_max_us": ct["mutex_wait_max_us"],
+            "stack_words": size, "hwm_words": hwm_min,
+            "stack_used_pct": (None if not size
                                else round(100.0 * (size - hwm_min) / size, 1)),
             "cpu_avg_pct": round(sum(cpu) / len(cpu), 2) if cpu else None,
             "cpu_max_pct": max(cpu) if cpu else None,
@@ -205,6 +236,22 @@ def control_events(plant: list[dict]) -> dict:
 def rta_measured(tasks: list[dict], system: dict, margin: float) -> dict:
     by = {t["task"]: t for t in tasks}
     items = copy.deepcopy(rta.ITEMS)
+    has_crash = "tCrash" in by
+    prio = PRIO_CRASH if has_crash else PRIO
+    users = MUTEX_USERS + (("tCrash",) if has_crash else ())
+    if has_crash:
+        for it in items:
+            if it.name in prio:
+                it.prio = str(prio[it.name])
+        tasks_at = next(i for i, it in enumerate(items) if it.kind != "ISR")
+        for name, nvic, period, cost in reversed(CRASH_ISRS):
+            items.insert(tasks_at, rta.Item(name, "ISR", nvic, period, None, cost,
+                                            basis="extra (airbag); C estimado"))
+        at = next(i for i, it in enumerate(items) if it.name == "tEstimator")
+        items.insert(at, rta.Item(
+            "tCrash", "tarefa", "9", T_CRASH_US, D_CRASH_US, 150, S=S_CRASH_US,
+            basis="extra: bloco de 5 amostras do GY-521 (S = leitura I2C da FIFO)",
+            resources="notificação, semáforo I2C, state_mutex, ecu.events"))
     sched_lock = system.get("scheduler_lock_max_us") or 0.0
     hil_s = rta.uart_us(max(v for k, v in MSG_BYTES_M2.items() if k != "0x81")
                         + MSG_BYTES_M2["0x81"], VCP_BAUD_M2)
@@ -218,8 +265,10 @@ def rta_measured(tasks: list[dict], system: dict, margin: float) -> dict:
         if it.kind == "ISR":
             continue
         if it.name == "tDiagnostics":
-            it.T = it.D = T_DIAG_M2_US
-            it.basis = "1 mensagem HIL por ativação (0x82–0x86 em rodízio, 200 ms)"
+            it.T = it.D = T_DIAG_CRASH_US if has_crash else T_DIAG_M2_US
+            it.basis = ("1 mensagem HIL por ativação (0x87 alternada com 0x82–0x88, 100 ms)"
+                        if has_crash else
+                        "1 mensagem HIL por ativação (0x82–0x86 em rodízio, 200 ms)")
         if it.name == "Tmr Svc":
             it.D = D_TMR_SVC_M2_US
             it.basis = ("soft: callback atrasado só prolonga a retenção de 150 ms; "
@@ -234,8 +283,8 @@ def rta_measured(tasks: list[dict], system: dict, margin: float) -> dict:
                         + it.basis)
         # B: maior seção crítica de uma tarefa de prioridade menor (herança de
         # prioridade: no máximo uma) + maior trecho com o scheduler suspenso.
-        lower = [by[n]["mutex_hold_max_us"] or 0.0 for n in MUTEX_USERS
-                 if n in by and PRIO[n] < PRIO[it.name]]
+        lower = [by[n]["mutex_hold_max_us"] or 0.0 for n in users
+                 if n in by and prio[n] < prio[it.name]]
         it.B = round(max(lower, default=0.0) + (sched_lock if it.name != "tDiagnostics" else 0.0), 1)
     rta.rta(items)
     for it in items:
