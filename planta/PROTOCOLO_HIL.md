@@ -45,6 +45,13 @@ veículo (sob `state_mutex`) e a tCanTx deixa de transmitir; a planta usa a
 0x81 como comando (`--actuator hil`). Estimador, controle, timer, event group
 e mailboxes não mudam.
 
+### 0x02 — comando do airbag, PC para ECU (extra)
+
+Formato `<BBhh`, 6 bytes: tipo (1 = pulso de teste, 2 = rearme), duração [ms,
+1–60], pico em X e em Y [0,01 g]. O pulso (meia onda) é somado às amostras do
+acelerômetro **dentro da ECU** e passa pelo mesmo algoritmo, pela mesma trava de
+velocidade e pelas mesmas saídas. O rearme só é aceito com o carro abaixo de 1 m/s.
+
 ### 0x81 — comando do atuador, ECU para PC
 
 Formato `<2fIII`, 20 bytes: limite de torque [%], slip, flags do sistema,
@@ -124,9 +131,29 @@ Formato `<5H5IHI2H2B`, 42 bytes:
 - flags do build: bit 0 otimizado (`make OPT=-O2`), bit 1 `make TEST=overrun`
   (E9), bit 2 `WHEEL_SRC=hil`.
 
-0x87 e 0x88 ficam reservadas para o extra do airbag (branch `extra-airbag`).
+0x87 e 0x88 são do extra do airbag (abaixo). A EXTI9_5 e a I2C3 do GY-521 são
+medidas como as outras ISRs, mas vão na 0x88 para a 0x89 manter o layout do M3.
 
 Os valores máximos são acumulados desde o reset da placa.
 
 Frames inválidos, versão desconhecida, comprimento
 maior que 64 ou CRC incorreto são descartados pelo parser ressíncrono.
+
+### 0x87 — estado do airbag, ECU para PC (extra)
+
+Formato `<6B3h2H2h7HI`, 38 bytes, a 5 Hz e na hora em que um airbag dispara:
+estado do sensor (0 ausente, 1 ok, 2 sem INT), WHO_AM_I, flags (bit 0 armado,
+1 disparado, 2 pulso de teste, 3 em evento), máscara de airbags (bit 0 motorista,
+1 passageiro, 2 lateral/cortina esq., 3 lateral/cortina dir., 4 pré-tensionador),
+direções (bit 0 frontal, 1 traseira, 2 esq., 3 dir.), reservado, aceleração bruta
+X/Y/Z [mg], pico desde a última 0x87 e pico do último evento [0,01 g], ΔV X e Y
+[mm/s], tempo do início do evento até a decisão [ms], latência ISR do INT → saídas
+[µs], eventos rejeitados, eventos com airbag desarmado, disparos, erros I2C,
+resets da FIFO e total de amostras.
+
+### 0x88 — medições da tCrash, ECU para PC (extra)
+
+Formato `<I10HI`, 28 bytes: ativações, início→fim máx. [µs], C máx. e médio [0,1 µs],
+R máx. [µs], pilha livre [palavras], CPU [‰], maior posse [0,1 µs] e maior espera
+[µs] do `state_mutex`, C exclusivo máx. da ISR do INT (EXTI9_5) e da I2C3
+[0,1 µs] e número de pulsos do INT. Fica fora de 0x82–0x86 porque essas já ocupam 64 bytes.

@@ -6,7 +6,7 @@ import unittest
 from backend.dynamics import (FLAG_ECU_TIMEOUT, FLAG_LOW_MU_EVENT,
                                FLAG_TYRE_OVERHEAT, LAP_LENGTH_M, VehicleModel,
                                lap_target)
-from backend.engine import Tsc1Monitor
+from backend.engine import CRASH_PULSES, SimulationEngine, Tsc1Monitor
 from backend import hil_protocol, j1939
 
 
@@ -193,6 +193,56 @@ class DynamicsTests(unittest.TestCase):
             snapshot = model.snapshot()
             self.assertGreaterEqual(snapshot["vehicle_speed_kph"], 0.0)
             self.assertLessEqual(snapshot["vehicle_speed_kph"], model.profile.max_speed_kph)
+
+
+class CrashTests(unittest.TestCase):
+    """Extra: airbag messages and the virtual stand-in."""
+
+    def test_crash_messages_match_firmware_layout(self) -> None:
+        payload = struct.pack("<6B3h2H2h7HI", 1, 0x68, 0b0111, 3, 1, 0,
+                              -1000, 20, 1010, 350, 1180, -900, 12, 9, 240,
+                              2, 1, 1, 0, 0, 5000)
+        self.assertEqual(len(payload), 38)
+        crash = hil_protocol.decode_crash(
+            hil_protocol.HilMessage(hil_protocol.MSG_CRASH, 0, payload))
+        assert crash is not None
+        self.assertEqual(crash["sensor"], "ok")
+        self.assertTrue(crash["armed"] and crash["deployed"] and crash["test_pulse"])
+        self.assertEqual((crash["deployed_mask"], crash["directions"]), (3, 1))
+        self.assertEqual(crash["event_dv_mps"], [-0.9, 0.012])
+        self.assertEqual((crash["event_ms"], crash["deploy_latency_us"]), (9, 240))
+        self.assertEqual(crash["samples"], 5000)
+        task = hil_protocol.decode_crash_task(hil_protocol.HilMessage(
+            hil_protocol.MSG_CRASH_TASK, 0,
+            struct.pack("<I10HI", 10, 1200, 905, 410, 1500, 120, 14, 30, 4, 52, 31, 5000)))
+        assert task is not None
+        self.assertEqual((task["exec_max_us"], task["cpu_pct"]), (90.5, 1.4))
+
+    def test_crash_command_frame(self) -> None:
+        frame = hil_protocol.encode_crash_command(
+            hil_protocol.CRASH_CMD_TEST_PULSE, 5, 20, -12.0, 3.0)
+        message, = hil_protocol.Parser().feed(frame)
+        self.assertEqual(message.message_type, hil_protocol.MSG_EVENT)
+        self.assertEqual(struct.unpack("<BBhh", message.payload), (1, 20, -1200, 300))
+
+    def test_virtual_crash_deploys_stops_and_rearms(self) -> None:
+        for kind, (_, _, _, directions, airbags) in CRASH_PULSES.items():
+            engine = SimulationEngine()
+            engine.command({"action": "crash", "kind": kind})
+            self.assertFalse(engine.crash_status()["deployed"], "parked: not armed")
+            engine.model.vehicle_speed_mps = 30.0
+            engine.command({"action": "crash", "kind": kind})
+            for i in range(60):
+                engine._step(1000.0 + i * 0.01)
+            status = engine.crash_status()
+            self.assertEqual(status["deployed_mask"], airbags)
+            self.assertEqual(status["directions"], directions)
+            self.assertEqual(engine.model.crashed, bool(airbags))
+            if airbags:
+                self.assertEqual(engine.model.vehicle_speed_mps, 0.0)
+                engine.command({"action": "rearm"})
+                engine._step(1001.0)
+                self.assertFalse(engine.model.crashed)
 
 
 class Tsc1MonitorTests(unittest.TestCase):

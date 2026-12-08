@@ -106,7 +106,7 @@ class SocketCanAdapter:
 
 
 class SerialHilAdapter:
-    """ST-LINK VCP link: plant frames out (0x01), ECU frames in (0x81-0x86).
+    """ST-LINK VCP link: plant frames out (0x01), ECU frames in (0x81-0x88).
 
     Every supervision message (0x82-0x86, 0x89) is handed to `on_message` so the
     engine can log it. Each 0x81 carries the sequence of the plant frame the
@@ -132,6 +132,8 @@ class SerialHilAdapter:
         self.parse_errors: deque[tuple[float, int, int]] = deque(maxlen=256)
         self.garbage_bytes = 0
         self.garbage_frames = 0
+        self.last_crash: dict[str, object] = {}
+        self.last_crash_task: dict[str, object] = {}
         self.last_actuator: dict[str, float | int] = {}
         self.new_actuators: list[tuple[float, dict[str, float | int]]] = []
         self.on_message: Callable[[str, dict[str, object]], None] | None = None
@@ -140,6 +142,7 @@ class SerialHilAdapter:
         self.actuator_frames = 0
         self._sent: dict[int, float] = {}
         self._last_echo = -1
+        self._event_sequence = 0
         self.e2e_ms: deque[float] = deque(maxlen=self.E2E_WINDOW)
         self.e2e_count = 0
         self.e2e_max_ms = 0.0
@@ -224,6 +227,20 @@ class SerialHilAdapter:
         self.garbage_bytes += len(noise) + len(bad_crc) + len(bad_len)
         self.garbage_frames += 1
         return True
+
+    def send_crash_command(self, kind: int, duration_ms: int = 0,
+                           ax_g: float = 0.0, ay_g: float = 0.0) -> bool:
+        """0x02: crash test pulse or rearm (extra)."""
+        if not self.connected:
+            return False
+        self._event_sequence = (self._event_sequence + 1) & 0xFF
+        try:
+            self.serial.write(hil_protocol.encode_crash_command(
+                kind, self._event_sequence, duration_ms, ax_g, ay_g))
+            return True
+        except (OSError, TimeoutError) as exc:
+            self.error = f"HIL serial TX: {exc}"
+            return False
 
     def _actuator(self, now: float, actuator: dict[str, float | int]) -> None:
         self.last_actuator = actuator

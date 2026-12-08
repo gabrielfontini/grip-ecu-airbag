@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "ecu_diag.h"
 #include "hil_uart_driver.h"
+#include "mpu6050_driver.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -219,6 +220,29 @@ void TIM6_DAC_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/* EXTRA (airbag): GY-521 INT pin and I2C3, see mpu6050_driver.c. Measured
+ * like the others; reported in 0x88 so the 0x89 layout stays the M3 one. */
+void EXTI9_5_IRQHandler(void)
+{
+  EcuIsrStamp isr_start = EcuDiag_IsrEnter();
+  Mpu6050_ExtiIrq();
+  EcuDiag_IsrExit(ECU_ISR_GY521_INT, isr_start);
+}
+
+void I2C3_EV_IRQHandler(void)
+{
+  EcuIsrStamp isr_start = EcuDiag_IsrEnter();
+  Mpu6050_I2cEventIrq();
+  EcuDiag_IsrExit(ECU_ISR_I2C3, isr_start);
+}
+
+void I2C3_ER_IRQHandler(void)
+{
+  EcuIsrStamp isr_start = EcuDiag_IsrEnter();
+  Mpu6050_I2cErrorIrq();
+  EcuDiag_IsrExit(ECU_ISR_I2C3, isr_start);
+}
 
 /**
   * @brief This function handles LPUART1 global interrupt.

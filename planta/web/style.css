@@ -172,6 +172,26 @@ input[type=range] { width: 100%; accent-color: var(--cyan); height: 18px; }
 }
 .bus { position: relative; height: 112px; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); background: #070b10; }
 
+/* ----------------------------------------------------------- extra: airbag */
+.crash-box { margin-top: 10px; padding: 10px; border-radius: 10px; border: 1px solid rgba(255, 77, 94, 0.3); background: rgba(255, 77, 94, 0.05); }
+.crash-title { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 12px; }
+.crash-title small { font: 10px var(--mono); color: var(--faint); }
+.crash-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+.crash-pad button, .rearm {
+  padding: 8px 4px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--panel-2);
+  font: 600 11px var(--mono); cursor: pointer;
+}
+.crash-pad button:hover { border-color: var(--red); }
+.rearm { width: 100%; margin-top: 6px; color: var(--lime); border-color: rgba(163, 230, 53, 0.4); }
+.rearm:disabled { color: var(--faint); border-color: var(--line); cursor: default; }
+.crash-panel { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: center; }
+.g-meter { width: 110px; height: 110px; display: block; }
+.airbags { display: grid; gap: 4px; }
+.airbag { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; font: 11px var(--mono); color: var(--muted); border: 1px solid var(--line); }
+.airbag i { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.airbag.on { color: #fff; border-color: var(--red); background: rgba(255, 77, 94, 0.18); }
+.airbag.on i { background: var(--red); box-shadow: 0 0 10px var(--red); }
+
 /* --------------------------------------------------------------- realtime */
 .realtime { font-size: 12px; max-height: calc(560px + 122px); overflow: auto; }
 .spark { width: 100%; height: 70px; display: block; border-radius: 8px; background: rgba(255, 255, 255, 0.02); }

@@ -68,6 +68,9 @@ OVERHEAT_GRIP_FACTOR = 0.70  # μ multiplier while a tyre is overheated
 # Plant flags sent to the ECU in the HIL plant-state message.
 FLAG_LOW_MU_EVENT = 1 << 0   # sporadic event: low-grip patch or injected slip
 FLAG_TYRE_OVERHEAT = 1 << 1  # physical failure: driven tyre above 140 °C
+# Extra (airbag): deceleration while the car crushes against the obstacle.
+CRASH_DECEL = 250.0          # m/s², ~25 g, order of a severe frontal impact
+
 FLAG_ECU_TIMEOUT = 1 << 2    # plant received no TSC1 for more than 100 ms
 
 
@@ -151,6 +154,7 @@ class VehicleModel:
         self.autopilot = True
         self.ecu_timeout = False
         self.overheat_events = 0
+        self.crashed = False
         self.wheels = [
             WheelState("FL", "Front left", temperature_c=60.0),
             WheelState("FR", "Front right", temperature_c=60.0),
@@ -185,6 +189,18 @@ class VehicleModel:
 
     def inject_slip(self, duration_s: float = 1.8) -> None:
         self.injected_slip_s = max(self.injected_slip_s, duration_s)
+
+    def crash(self) -> None:
+        """Impact: the car stops and stays stopped until clear_crash()."""
+        self.crashed = True
+        self.failsafe_active = True      # virtual ECU: torque limit 0 %
+        self.injected_slip_s = 0.0
+
+    def clear_crash(self) -> None:
+        self.crashed = False
+        self.failsafe_active = False
+        self.autopilot = True
+        self.brake_pct = 0.0
 
     def _ice_patch_active(self) -> bool:
         return self.scenario_key == "ice_patch" and 3.0 < self.elapsed_s % 9.0 < 5.6
@@ -240,7 +256,12 @@ class VehicleModel:
         """
         if not self.running:
             return
-        if self.autopilot:
+        if self.crashed:
+            self.throttle_pct = 0.0
+            self.brake_pct = 100.0
+            self.steering_deg = 0.0
+            self.vehicle_speed_mps = max(0.0, self.vehicle_speed_mps - CRASH_DECEL * dt)
+        elif self.autopilot:
             self._drive_autopilot(dt)
         self.elapsed_s += dt
         self.sequence += 1
@@ -383,5 +404,6 @@ class VehicleModel:
             "low_mu_event": bool(self.flags & FLAG_LOW_MU_EVENT),
             "tyre_overheat": bool(self.flags & FLAG_TYRE_OVERHEAT),
             "overheat_events": self.overheat_events,
+            "crashed": self.crashed,
         }
 

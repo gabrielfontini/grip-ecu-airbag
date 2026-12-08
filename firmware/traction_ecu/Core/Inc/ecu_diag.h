@@ -17,8 +17,12 @@ typedef enum
   ECU_TASK_HIL_RX,
   ECU_TASK_HIL_CTRL,
   ECU_TASK_HIL_TX,
+  ECU_TASK_CRASH,          /* EXTRA: reported in 0x88, not in 0x82-0x86 */
   ECU_TASK_COUNT
 } EcuTaskId;
+
+/* Tasks carried by the fixed 64-byte messages 0x82-0x86. */
+#define ECU_TASK_REPORTED ((uint32_t)ECU_TASK_CRASH)
 
 /* Interrupt handlers measured with the DWT (M3): entry -> exit of the
  * IRQHandler in stm32g4xx_it.c, HAL dispatch included, minus the time of
@@ -30,6 +34,9 @@ typedef enum
   ECU_ISR_EXTI_B1,         /* EXTI15_10, B1/PC13, NVIC 5 */
   ECU_ISR_LPUART1,         /* HIL VCP, 1 byte RX or TX, NVIC 7 */
   ECU_ISR_TIM6,            /* HAL timebase, NVIC 15 */
+  ECU_ISR_REPORTED,        /* the five above go in 0x89 */
+  ECU_ISR_GY521_INT = ECU_ISR_REPORTED, /* EXTRA: EXTI9_5, PC6, NVIC 6 (0x88) */
+  ECU_ISR_I2C3,            /* EXTRA: I2C3 EV + ER, NVIC 7, same priority (0x88) */
   ECU_ISR_COUNT
 } EcuIsrId;
 

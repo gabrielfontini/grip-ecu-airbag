@@ -53,6 +53,18 @@
       <button class="btn-event" data-action="inject_slip">
         <span>❄</span> Placa de gelo <small>evento esporádico · espaço</small>
       </button>
+      <div class="crash-box">
+        <div class="crash-title"><b>Impacto</b><small>pulso de teste na ECU</small></div>
+        <div class="crash-pad">
+          <button data-crash="oblique" title="Frontal oblíqua (frente + esquerda)">↘ oblíq.</button>
+          <button data-crash="front" title="Frontal">▼ frente</button>
+          <button data-crash="bump" title="Pico curto: não deve disparar">batida leve</button>
+          <button data-crash="left" title="Lateral esquerda">▶ esq</button>
+          <button data-crash="rear" title="Traseira">▲ trás</button>
+          <button data-crash="right" title="Lateral direita">dir ◀</button>
+        </div>
+        <button class="rearm" id="rearm" data-action="rearm" disabled>Rearmar airbags</button>
+      </div>
       <p class="keys">Teclado: ↑ acelera · ↓ freia · ← → volante</p>
 
       <h2>Pista</h2>
@@ -117,6 +129,20 @@
         <div><span>CPU total</span><b id="cpu-load">—</b></div>
         <div><span>heap mín livre</span><b id="heap-min">—</b></div>
         <div><span>latência B1</span><b id="btn-lat">—</b></div>
+      </div>
+
+      <h2>Airbag <small id="crash-sensor">extra · aguardando 0x87</small></h2>
+      <div class="crash-panel">
+        <canvas id="g-canvas" class="g-meter"></canvas>
+        <div class="airbags" id="airbags"></div>
+      </div>
+      <div class="kv-grid">
+        <div><span>estado</span><b id="crash-state">—</b></div>
+        <div><span>último pico</span><b id="crash-peak">—</b></div>
+        <div><span>ΔV x / y</span><b id="crash-dv">—</b></div>
+        <div><span>decisão / ISR→saída</span><b id="crash-lat">—</b></div>
+        <div><span>sem disparo</span><b id="crash-rej">—</b></div>
+        <div><span>erros I2C</span><b id="crash-i2c">—</b></div>
       </div>
 
       <h2>Barramento CAN</h2>

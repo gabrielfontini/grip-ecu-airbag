@@ -20,7 +20,8 @@ typedef enum
   HIL_MSG_RUNTIME = 0x84U,
   HIL_MSG_EXEC = 0x85U,
   HIL_MSG_EXEC_COUNTERS = 0x86U,
-  /* 0x87/0x88 are reserved for the airbag extra (branch extra-airbag). */
+  HIL_MSG_CRASH = 0x87U,           /* EXTRA: airbag status */
+  HIL_MSG_CRASH_TASK = 0x88U,      /* EXTRA: tCrash measurements */
   HIL_MSG_ISR_TIMING = 0x89U
 } HilMessageType;
 
