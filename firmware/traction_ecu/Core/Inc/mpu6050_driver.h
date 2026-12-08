@@ -20,6 +20,14 @@
 #define MPU_BLOCK_SAMPLES   5U      /* 5 ms at 1 kHz */
 #define MPU_MAX_SAMPLES     10U     /* per read */
 #define MPU_LSB_PER_G       2048.0F /* +/-16 g */
+/* Zero-g offsets of the bench module (clone, WHO_AM_I 0x68), fitted on
+ * 2026-12-08 from 6 still poses: the scale was within 1.5 % of 2048 LSB/g on
+ * every axis, but the offsets are far beyond the datasheet's +/-80 mg.
+ * Subtracted before anything else, so 0x87 shows real g. The detector does
+ * not depend on them (it removes its own baseline). */
+#define MPU_OFFSET_X_G      (-0.879F)
+#define MPU_OFFSET_Y_G      (-1.958F)
+#define MPU_OFFSET_Z_G      (-0.054F)
 
 typedef struct
 {

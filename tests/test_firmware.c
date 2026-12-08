@@ -276,6 +276,44 @@ static void test_crash_detection(void)
   /* The detector is reusable after an event. */
   assert(crash_pulse(&detector, 0.0F, 12.0F, 20U, 0.5F).directions ==
          CRASH_DIR_RIGHT);
+
+  /* Bench, 2026-12-08: the first sample was 0 g but the (clone) sensor sits
+   * at (-0.9, -1.9) g, far outside the tracking band. The baseline must
+   * re-seed once the sensor is still, and a hit is then judged right. */
+  CrashDetect_Init(&detector);
+  (void)CrashDetect_Step(&detector, 0.0F, 0.0F, 0.0F, 0.0F);
+  for (uint32_t i = 0U; i < 1000U; ++i)
+  {
+    (void)CrashDetect_Step(&detector, -0.9F, -1.9F, 0.0F, 0.0F);
+  }
+  assert(detector.reseeds == 1U);
+  assert(fabsf(detector.baseline_y_g + 1.9F) < 0.05F);
+  CrashDecision hit = {0};
+  for (uint32_t i = 0U; i < 120U; ++i)
+  {
+    float shape = 0.0F;
+    if (i < 20U)
+    {
+      float phase = ((float)i + 0.5F) / 20.0F;
+      shape = 4.0F * phase * (1.0F - phase);
+    }
+    CrashDecision d = CrashDetect_Step(&detector, -0.9F - 12.0F * shape,
+                                       -1.9F, 0.0F, 0.0F);
+    if ((hit.result == CRASH_NONE) && (d.result != CRASH_NONE))
+    {
+      hit = d;
+    }
+  }
+  assert(hit.result == CRASH_TRIGGER);
+  assert(hit.directions == CRASH_DIR_FRONT);
+  /* A slow re-orientation does not open an event and is absorbed. */
+  for (uint32_t i = 0U; i < 1500U; ++i)
+  {
+    float k = (i < 500U) ? ((float)i / 500.0F) : 1.0F;
+    assert(CrashDetect_Step(&detector, -0.9F + 0.9F * k, -1.9F - 1.0F * k,
+                            0.0F, 0.0F).result == CRASH_NONE);
+  }
+  assert(fabsf(detector.baseline_y_g + 2.9F) < 0.05F);
 }
 
 int main(void)

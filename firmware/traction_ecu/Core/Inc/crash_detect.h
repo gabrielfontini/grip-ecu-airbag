@@ -23,6 +23,13 @@
 #define CRASH_DIRECTION_COS      0.5F     /* +/-60 deg around each axis */
 #define CRASH_BASELINE_ALPHA     0.002F   /* gravity/tilt tracking, ~0.5 s */
 #define CRASH_BASELINE_BAND_G    0.5F     /* only tracked while quiet */
+/* Re-seed: the band tracking above never recovers when the baseline is off
+ * by more than the band (first sample bad, sensor re-mounted). If the sensor
+ * is still for CRASH_RESEED_MS (every sample within CRASH_STILL_BAND_G of a
+ * ~20 ms average) and no event is open, the baseline jumps to that average. */
+#define CRASH_STILL_ALPHA        0.05F
+#define CRASH_STILL_BAND_G       0.1F
+#define CRASH_RESEED_MS          500U
 
 /* Outputs (bit = squib channel = LED on the bench). */
 enum
@@ -49,6 +56,10 @@ typedef struct
   float baseline_x_g;
   float baseline_y_g;
   bool baseline_ready;
+  float still_x_g;           /* short average used by the re-seed */
+  float still_y_g;
+  uint32_t still_samples;
+  uint32_t reseeds;
   bool in_event;
   uint32_t event_samples;
   uint32_t quiet_samples;

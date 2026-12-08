@@ -55,7 +55,32 @@ CrashDecision CrashDetect_Step(CrashDetector *detector, float ax_g, float ay_g,
   {
     detector->baseline_x_g = ax_g;
     detector->baseline_y_g = ay_g;
+    detector->still_x_g = ax_g;
+    detector->still_y_g = ay_g;
     detector->baseline_ready = true;
+  }
+  detector->still_x_g += CRASH_STILL_ALPHA * (ax_g - detector->still_x_g);
+  detector->still_y_g += CRASH_STILL_ALPHA * (ay_g - detector->still_y_g);
+  if ((fabsf(ax_g - detector->still_x_g) < CRASH_STILL_BAND_G) &&
+      (fabsf(ay_g - detector->still_y_g) < CRASH_STILL_BAND_G))
+  {
+    detector->still_samples++;
+  }
+  else
+  {
+    detector->still_samples = 0U;
+  }
+  if (!detector->in_event &&
+      (detector->still_samples >= (uint32_t)(CRASH_RESEED_MS * 0.001F /
+                                             CRASH_SAMPLE_DT_S)))
+  {
+    if ((fabsf(detector->still_x_g - detector->baseline_x_g) >= CRASH_BASELINE_BAND_G) ||
+        (fabsf(detector->still_y_g - detector->baseline_y_g) >= CRASH_BASELINE_BAND_G))
+    {
+      detector->baseline_x_g = detector->still_x_g;
+      detector->baseline_y_g = detector->still_y_g;
+      detector->reseeds++;
+    }
   }
   float x = ax_g - detector->baseline_x_g;
   float y = ay_g - detector->baseline_y_g;

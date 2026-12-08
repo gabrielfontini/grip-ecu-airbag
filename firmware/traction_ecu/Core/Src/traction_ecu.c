@@ -1477,8 +1477,8 @@ static void crash_process_sample(const MpuSample *sample)
   float shape = crash_pulse_shape();
   float inject_x = shape * (float)crash.pulse.ax_cg * 0.01F;
   float inject_y = shape * (float)crash.pulse.ay_cg * 0.01F;
-  float ax = (float)sample->x / MPU_LSB_PER_G;
-  float ay = (float)sample->y / MPU_LSB_PER_G;
+  float ax = ((float)sample->x / MPU_LSB_PER_G) - MPU_OFFSET_X_G;
+  float ay = ((float)sample->y / MPU_LSB_PER_G) - MPU_OFFSET_Y_G;
 
   if (!crash.detector.in_event)
   {
@@ -1500,7 +1500,8 @@ static void crash_process_sample(const MpuSample *sample)
   taskENTER_CRITICAL();
   crash.status.accel_mg[0] = to_i16(1000.0F * (ax + inject_x));
   crash.status.accel_mg[1] = to_i16(1000.0F * (ay + inject_y));
-  crash.status.accel_mg[2] = to_i16(1000.0F * (float)sample->z / MPU_LSB_PER_G);
+  crash.status.accel_mg[2] = to_i16(1000.0F * (((float)sample->z / MPU_LSB_PER_G) -
+                                              MPU_OFFSET_Z_G));
   if (peak_cg > crash.status.window_peak_cg)
   {
     crash.status.window_peak_cg = peak_cg;
