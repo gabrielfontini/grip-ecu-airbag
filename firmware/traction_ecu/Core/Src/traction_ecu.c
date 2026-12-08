@@ -1347,6 +1347,16 @@ static void HilTxTask(void *argument)
  * tCrash reads the FIFO, runs crash_detect and writes the squib outputs
  * (LEDs on the bench, never a pyrotechnic load). */
 
+/* Bench wiring (2026-12-08): 3V3 -> resistor -> LED -> pin, so the pin
+ * sinks the current and an output is ON at 0 V. In idle the pin sits at
+ * 3.3 V and the LED sees no voltage. Set 0 for pin -> resistor -> LED -> GND.
+ * The rail must be 3V3: with 5 V the LED would glow with the pin high. */
+#ifndef AIRBAG_ACTIVE_LOW
+#define AIRBAG_ACTIVE_LOW 1
+#endif
+#define AIRBAG_PIN_ON   (AIRBAG_ACTIVE_LOW ? GPIO_PIN_RESET : GPIO_PIN_SET)
+#define AIRBAG_PIN_OFF  (AIRBAG_ACTIVE_LOW ? GPIO_PIN_SET : GPIO_PIN_RESET)
+
 typedef struct
 {
   GPIO_TypeDef *port;
@@ -1367,13 +1377,16 @@ static void airbag_write(uint8_t mask)
   for (uint32_t i = 0U; i < AIRBAG_CHANNELS; ++i)
   {
     HAL_GPIO_WritePin(airbag_outputs[i].port, airbag_outputs[i].pin,
-                      ((mask & (1U << i)) != 0U) ? GPIO_PIN_SET
-                                                 : GPIO_PIN_RESET);
+                      ((mask & (1U << i)) != 0U) ? AIRBAG_PIN_ON
+                                                 : AIRBAG_PIN_OFF);
   }
 }
 
 static void Airbag_Init(void)
 {
+  /* Level set before the pins become outputs: no flash at boot. */
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
   airbag_write(0U);
   for (uint32_t i = 0U; i < AIRBAG_CHANNELS; ++i)
   {
