@@ -1,15 +1,38 @@
-# ECU de controle de tração — NUCLEO-G431RB + FreeRTOS
+# ECU de controle de tração + airbag — NUCLEO-G431RB + FreeRTOS
 
-Projeto de Sistemas Embarcados 2. É uma ECU de controle de tração em uma
-NUCLEO-G431RB com FreeRTOS (CMSIS-RTOS v2 gerado pelo CubeMX, API nativa nas
-tarefas). A planta veicular é virtual, escrita em Python, e roda no PC. Ela
-publica as velocidades das rodas e o estado do motor pelo **barramento CAN
-real** (J1939, 500 kbit/s), usando o adaptador **C3CAN** (ESP32-C3,
-SLCAN/SocketCAN). A ECU responde com o limite de torque **TSC1**. Pela VCP do
-ST-LINK (LPUART1, 230 400 bit/s) passa só a supervisão HIL, com os dados
-medidos na placa: C de cada tarefa e ISR, R, jitter, pilhas, heap e CPU.
+Repositório do Reels **"Dois computadores no seu carro reagem mais rápido do que
+você pisca"**. Uma placa só (NUCLEO-G431RB, STM32G431 com FreeRTOS) roda os dois:
 
-**Situação: entrega final (M3).** Estado do código na tag `final`.
+- **Controle de tração.** Um carro simulado no PC manda as velocidades das rodas
+  pela **rede CAN real** (J1939, 500 kbit/s). Quando uma roda patina, a ECU
+  limita o torque do motor (mensagem TSC1). O controle roda **a cada 5 ms**.
+- **Airbag** (extra, fora da entrega da disciplina). Um acelerômetro **GY-521**
+  (MPU-6050) lido **1 000 vezes por segundo** decide se foi batida ou buraco e de
+  que lado. Cada LED é um airbag. Na batida frontal, motorista e passageiro
+  disparam e o torque vai a 0 %.
+
+| O que aparece no vídeo | Onde está |
+|---|---|
+| Firmware da ECU (tração + airbag) | `firmware/traction_ecu/` — detector em `Core/Src/crash_detect.c`, GY-521 em `Core/Src/mpu6050_driver.c` |
+| Carro simulado e painel (Vortex TCS Lab) | `planta/` — `python3 run_dashboard.py` abre em `http://127.0.0.1:8765`; sem hardware, roda com uma ECU virtual |
+| `candump` com o tráfego no barramento | `can-utils` no Linux, com o C3CAN em `can0` (`./tools/c3can_up.sh`) |
+| Adaptador CAN com ESP32-C3 (C3CAN) | repositório próprio: https://github.com/gabrielfontini/c3can |
+| Campo "decisão / ISR→saída" do painel | `6 ms / 937 µs` no vídeo: do início do impacto até a decisão do detector, e da interrupção do sensor até a saída do LED |
+| Cases impressas em 3D | ainda não publicadas; entram em `cases/` |
+
+A ECU de tração é o projeto de **Sistemas Embarcados 2** (Engenharia Eletrônica,
+UTFPR Campo Mourão). A entrega oficial é o estado da tag `final` (também
+presente aqui); os commits depois dela adicionam o airbag.
+
+## A ECU de tração (entrega do M3)
+
+A ECU usa FreeRTOS (CMSIS-RTOS v2 gerado pelo CubeMX, API nativa nas tarefas).
+A planta veicular é virtual, escrita em Python, e roda no PC. Ela publica as
+velocidades das rodas e o estado do motor pelo barramento CAN real (J1939,
+500 kbit/s), usando o adaptador **C3CAN** (ESP32-C3, SLCAN/SocketCAN). A ECU
+responde com o limite de torque **TSC1**. Pela VCP do ST-LINK (LPUART1,
+230 400 bit/s) passa só a supervisão HIL, com os dados medidos na placa: C de
+cada tarefa e ISR, R, jitter, pilhas, heap e CPU.
 
 | Entrega | Onde |
 |---|---|
@@ -20,7 +43,7 @@ medidos na placa: C de cada tarefa e ISR, R, jitter, pilhas, heap e CPU.
 | Rastreabilidade requisito → modelo → código → ensaio → medição | `docs/rastreabilidade.md` |
 | Mudanças M0 → M1 → M2 → M3 (problemas, decisões, evidências) | `docs/mudancas.md` |
 
-## Resultado principal (E8: 300 s de carga combinada, build -O0)
+### Resultado principal (E8: 300 s de carga combinada, build -O0)
 
 Ensaio `ensaios/2026-11-29_e8_carga`: cenário split μ, placa de baixo μ a
 cada 5 s, 500 quadros CAN/s extras que passam pelo filtro e B1 apertado 10
@@ -130,7 +153,7 @@ notificações de tarefa, timer one-shot e anel SPSC de 512 B na UART.
 Fora do contrato do M0 (ver `docs/mudancas.md`). Sem o módulo, a ECU funciona
 igual e o painel mostra "GY-521 ausente".
 
-| GY-521 | NUCLEO | | Airbag (LED + resistor para GND) | NUCLEO |
+| GY-521 | NUCLEO | | Airbag (LED, ver ligação abaixo) | NUCLEO |
 |---|---|---|---|---|
 | VCC | 3V3 (CN7-16) | | motorista | PC0 (CN7-38) |
 | GND | GND (CN7-20) | | passageiro | PC1 (CN7-36) |
@@ -142,7 +165,15 @@ igual e o painel mostra "GY-521 ausente".
 - Módulo plano, **X apontando para a frente** do carro e Y para a esquerda.
 - **Não use PB8/PB9** (I2C "Arduino"): PB8 é o BOOT0 e o pull-up do módulo faria a
   placa entrar no bootloader ao ligar.
-- Os airbags são LEDs (330 Ω–1 kΩ); nenhuma carga pirotécnica.
+- Os airbags são LEDs (330 Ω–1 kΩ); nenhuma carga pirotécnica. Na bancada eles
+  estão ligados **3V3 → resistor → LED → pino**, então o pino fica em 3,3 V em
+  repouso e vai a 0 V quando o airbag dispara (`AIRBAG_ACTIVE_LOW=1`, o padrão em
+  `Core/Src/traction_ecu.c`). Para o esquema pino → resistor → LED → GND,
+  compile com `AIRBAG_ACTIVE_LOW=0`.
+- O GY-521 da bancada é um clone com offsets de zero-g grandes; a calibração de
+  6 posições paradas fica em `MPU_OFFSET_*_G` (`Core/Inc/mpu6050_driver.h`). Com
+  outro módulo, refaça a calibração. Parado fora da faixa por 0,5 s, a linha de
+  base do detector se refaz sozinha (`CRASH_RESEED_MS`).
 - Dispara com pico ≥ 3 g **e** ΔV ≥ 0,35 m/s, acima de 10 km/h (limiares de bancada
   em `Core/Inc/crash_detect.h`). Frontal → motorista + passageiro; lateral → lado
   atingido; traseira → pré-tensionador; oblíqua → as duas. Depois, torque 0 % até
@@ -289,4 +320,11 @@ O que mudou em cada passo, e por quê, está em `docs/mudancas.md`.
   ferramenta de bancada.
 
 O firmware é uma ECU acadêmica para planta virtual/HIL e não foi validado em
-veículo real.
+veículo real. O airbag acende LEDs: não use este código para acionar airbag de
+verdade.
+
+## Licença
+
+O código deste repositório (firmware próprio, planta, painel, análise e
+ferramentas) está sob a licença MIT (`LICENSE`). O código de terceiros acima
+mantém as licenças originais.
