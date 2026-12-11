@@ -170,9 +170,14 @@ class SerialHilAdapter:
                 if data and self.serial.in_waiting:
                     data += self.serial.read(self.serial.in_waiting)
             except (OSError, TypeError, AttributeError) as exc:
-                if not self._stop.is_set():
-                    self.error = f"HIL serial RX: {exc}"
-                return
+                if self._stop.is_set():
+                    return
+                self.error = f"HIL serial RX: {exc}"
+                # The ST-LINK re-enumerates when the USB link drops; the
+                # by-id path comes back, so keep reopening it.
+                if not self._reopen():
+                    return
+                continue
             if not data:
                 continue
             now = time.monotonic()
@@ -182,6 +187,20 @@ class SerialHilAdapter:
             if self.parser.crc_errors + self.parser.length_errors != errors:
                 self.parse_errors.append((now, self.parser.crc_errors,
                                           self.parser.length_errors))
+
+    def _reopen(self) -> bool:
+        try:
+            self.serial.close()
+        except (OSError, AttributeError):
+            pass
+        while not self._stop.wait(0.5):
+            try:
+                self.serial.open()
+            except (OSError, ValueError, AttributeError):
+                continue
+            self.error = None
+            return True
+        return False
 
     @property
     def connected(self) -> bool:
